@@ -113,4 +113,4 @@ py -3.12 -m venv .venv
 
 ## 文档与反馈
 
-[文档目录](docs/README.md) · [设置与排错](docs/usage.md#设置与排错) · [v2.1.0 发行记录](docs/release-v2.1.0-platforms-2026-11-10.md) · [提交问题](https://github.com/jarviscccwl/PointLabStudio/issues)
+[文档目录](docs/README.md) · [设置与排错](docs/usage.md#设置与排错) · [提交问题](https://github.com/jarviscccwl/PointLabStudio/issues)
