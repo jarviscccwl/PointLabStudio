@@ -39,7 +39,7 @@ class ClipPopup(QWidget):
         head.addWidget(self.chk_enable)
         root.addLayout(head)
 
-        hint = QLabel("拖动橙色手柄调整范围，Esc 取消拖动。此处只改变显示；要保存框内点，请选择「工程 → 导出裁剪内点云」。")
+        hint = QLabel("拖动橙色手柄调整范围，Esc 取消拖动。保存时选择「工作区 → 导出裁剪内点云」。")
         hint.setObjectName("dim")
         hint.setWordWrap(True)
         root.addWidget(hint)
@@ -60,7 +60,7 @@ class ClipPopup(QWidget):
                 grid.addWidget(spin, row, col * 2 + 1)
         root.addLayout(grid)
 
-        self.lbl_warning = QLabel("范围无效：每个轴的 min 必须小于 max，已忽略本次修改。")
+        self.lbl_warning = QLabel("每个轴的最小值都应小于最大值。")
         self.lbl_warning.setObjectName("warning")
         self.lbl_warning.setWordWrap(True)
         self.lbl_warning.hide()
@@ -121,6 +121,8 @@ class ClipPopup(QWidget):
         return self.chk_enable.isChecked()
 
     def set_enabled(self, enabled: bool):
+        if not enabled:
+            self.lbl_warning.hide()
         self.chk_enable.blockSignals(True)
         self.chk_enable.setChecked(bool(enabled))
         self.chk_enable.blockSignals(False)
@@ -150,6 +152,8 @@ class ClipPopup(QWidget):
 
     # ---------------- 内部 ----------------
     def _on_enabled(self, checked: bool):
+        if not checked:
+            self.lbl_warning.hide()
         self.enabled_changed.emit(bool(checked))
         if checked:
             self._timer.start()

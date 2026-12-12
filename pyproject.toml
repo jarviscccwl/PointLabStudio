@@ -1,6 +1,7 @@
 [project]
 name = "pointlab-studio"
-version = "2.1.0"
+version = "2.1.1"
+authors = [{name = "wenlin"}]
 description = "PointLabStudio — 桌面点云综合处理平台（PySide6 + pygfx）"
 readme = "README.md"
 requires-python = ">=3.11"

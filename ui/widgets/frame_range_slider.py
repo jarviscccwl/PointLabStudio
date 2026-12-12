@@ -27,7 +27,7 @@ class FrameRangeSlider(QSlider):
         self._active_handle = None
         self._hover_handle = None
         self._drag_handle = None
-        self._drag_offset = 0
+        self._drag_start = self._drag_value = 0
         self._theme = None
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
@@ -71,6 +71,14 @@ class FrameRangeSlider(QSlider):
 
     def minimumSizeHint(self) -> QSize:
         return self._with_selection_space(super().minimumSizeHint())
+
+    def initStyleOption(self, option) -> None:
+        super().initStyleOption(option)
+        if self._selection_enabled:
+            if self.orientation() == Qt.Horizontal:
+                option.rect.adjust(0, 0, 0, -22)
+            else:
+                option.rect.adjust(0, 0, -22, 0)
 
     def _with_selection_space(self, size: QSize) -> QSize:
         if self._selection_enabled:
@@ -150,7 +158,7 @@ class FrameRangeSlider(QSlider):
         horizontal = self.orientation() == Qt.Horizontal
         length = self.width() if horizontal else self.height()
         cross_length = self.height() if horizontal else self.width()
-        extent = min(18, max(1, (length - 2) // 2))
+        extent = min(22, max(1, (length - 2) // 2))
         positions = {"first": self._value_axis(self._first),
                      "last": self._value_axis(self._last)}
         starts = {name: max(0, min(length - extent, value - extent // 2))
@@ -163,10 +171,10 @@ class FrameRangeSlider(QSlider):
             normal = self._value_axis(self.minimum()) <= self._value_axis(self.maximum())
             low_name, high_name = ("first", "last") if normal else ("last", "first")
             starts[low_name], starts[high_name] = low, low + extent + 2
-        cross_start = max(0, cross_length - 18)
+        cross_start = max(0, cross_length - 22)
         if horizontal:
-            return {name: QRect(start, cross_start, extent, 16) for name, start in starts.items()}
-        return {name: QRect(cross_start, start, 16, extent) for name, start in starts.items()}
+            return {name: QRect(start, cross_start, extent, 20) for name, start in starts.items()}
+        return {name: QRect(cross_start, start, 20, extent) for name, start in starts.items()}
 
     def _hit_handle(self, position: QPoint) -> str | None:
         if not self._selection_enabled or not self.isEnabled():
@@ -182,13 +190,19 @@ class FrameRangeSlider(QSlider):
         else:
             self._store_selection(self._first, max(self._first, self._clamp(value)))
 
+    def _drag_to(self, position: QPoint) -> None:
+        delta = self._axis(position) - self._drag_start
+        # Multiple frames can share a pixel. A click must preserve the exact index.
+        value = self._pixel_value(self._value_axis(self._drag_value) + delta) if delta else self._drag_value
+        self._move_handle(self._drag_handle, value)
+
     def mousePressEvent(self, event) -> None:
         handle = self._hit_handle(event.position().toPoint())
         if event.button() == Qt.LeftButton and handle is not None:
             self.setFocus(Qt.MouseFocusReason)
             self._active_handle = self._drag_handle = handle
-            value = self._first if handle == "first" else self._last
-            self._drag_offset = self._axis(event.position().toPoint()) - self._value_axis(value)
+            self._drag_value = self._first if handle == "first" else self._last
+            self._drag_start = self._axis(event.position().toPoint())
             self._refresh_description()
             self.update()
             event.accept()
@@ -199,8 +213,7 @@ class FrameRangeSlider(QSlider):
 
     def mouseMoveEvent(self, event) -> None:
         if self._drag_handle is not None:
-            value = self._pixel_value(self._axis(event.position().toPoint()) - self._drag_offset)
-            self._move_handle(self._drag_handle, value)
+            self._drag_to(event.position().toPoint())
             event.accept()
             return
         handle = self._hit_handle(event.position().toPoint())
@@ -219,8 +232,7 @@ class FrameRangeSlider(QSlider):
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.LeftButton and self._drag_handle is not None:
-            value = self._pixel_value(self._axis(event.position().toPoint()) - self._drag_offset)
-            self._move_handle(self._drag_handle, value)
+            self._drag_to(event.position().toPoint())
             self._drag_handle = None
             self.update()
             event.accept()

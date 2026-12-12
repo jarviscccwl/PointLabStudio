@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 from core.calibration import CameraCalibration, extrinsics_from_pose, pose_from_extrinsics
 from core.calibration_files import combine_calibration, interpret_matrix, parse_numeric_matrix
 from ui.theme import get_theme
+from ui.widgets.fit_dialog import fit_dialog
 
 
 def _label(text):
@@ -42,6 +43,7 @@ def _scrolling_form(dialog, spacing):
 
 def _style(dialog, theme):
     colors = get_theme(theme)
+    dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.Ok).setObjectName("primary")
     dialog.setStyleSheet(
         f"QDialog {{ background: {colors['panel']}; color: {colors['text']}; }}"
         f"QLabel {{ color: {colors['text']}; }}"
@@ -49,9 +51,26 @@ def _style(dialog, theme):
         f"background: {colors['panel2']}; color: {colors['text']}; "
         f"border: 1px solid {colors['border_strong']}; border-radius: 5px; padding: 5px;"
         "}"
+        "QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus {"
+        f"border-color: {colors['accent']};"
+        "}"
         f"QComboBox QAbstractItemView {{ background: {colors['panel2']}; color: {colors['text']}; }}"
     )
     dialog.error.setStyleSheet(f"color: {colors['danger']};")
+
+
+def _number(edit, *, integer=False, positive=False):
+    try:
+        value = (int if integer else float)(edit.text())
+        if not math.isfinite(value) or (positive and value <= 0):
+            raise ValueError
+    except (ValueError, OverflowError):
+        edit.setFocus()
+        edit.selectAll()
+        edit.window().findChild(QScrollArea).ensureWidgetVisible(edit, 20, 32)
+        expected = "正整数" if integer else "正数" if positive else "有限数值"
+        raise ValueError(f"“{edit.accessibleName()}”须填写{expected}。") from None
+    return value
 
 
 class IntrinsicsDialog(QDialog):
@@ -67,7 +86,7 @@ class IntrinsicsDialog(QDialog):
     def __init__(self, calibration=None, image_size=None, theme="dark", parent=None):
         super().__init__(parent)
         self.setWindowTitle("编辑相机内参")
-        self.resize(720, 580)
+        fit_dialog(self, 720, 580)
         self._base = calibration
         self._image_size = image_size
         self.calibration = None
@@ -178,24 +197,12 @@ class IntrinsicsDialog(QDialog):
 
     def accept(self):
         try:
-            values = {}
-            for name, edit in self.fields.items():
-                try:
-                    value = int(edit.text().strip()) if name in ("width", "height") else float(edit.text())
-                except ValueError:
-                    raise ValueError(f"请填写有效的 {edit.accessibleName()}。") from None
-                if not math.isfinite(value) or (name in ("fx", "fy", "width", "height") and value <= 0):
-                    raise ValueError(f"{edit.accessibleName()} 必须是有限数值；焦距和图像尺寸须大于 0。")
-                values[name] = value
-            coefficients = []
-            for name, edit in self.coefficients.items():
-                try:
-                    value = float(edit.text())
-                except ValueError:
-                    raise ValueError(f"请填写有效的畸变系数 {name}。") from None
-                if not math.isfinite(value):
-                    raise ValueError(f"畸变系数 {name} 必须是有限数值。")
-                coefficients.append(value)
+            values = {
+                name: _number(edit, integer=name in ("width", "height"),
+                              positive=name in ("width", "height", "fx", "fy"))
+                for name, edit in self.fields.items()
+            }
+            coefficients = [_number(edit) for edit in self.coefficients.values()]
             self.calibration = CameraCalibration(
                 [[values["fx"], values["skew"], values["cx"]],
                  [0, values["fy"], values["cy"]], [0, 0, 1]],
@@ -215,7 +222,7 @@ class ExtrinsicsDialog(QDialog):
     def __init__(self, calibration, theme="dark", parent=None):
         super().__init__(parent)
         self.setWindowTitle("编辑雷达 → 相机外参")
-        self.resize(710, 490)
+        fit_dialog(self, 710, 490)
         self._base = calibration
         self.calibration = None
         self._active_mode = "pose"
@@ -312,15 +319,7 @@ class ExtrinsicsDialog(QDialog):
             except ValueError as error:
                 raise ValueError("外参无效：最后一行须为 0 0 0 1；旋转须正交且行列式为 +1。") from error
             return matrix
-        values = []
-        for name, edit in self.fields.items():
-            try:
-                value = float(edit.text())
-                if not math.isfinite(value):
-                    raise ValueError
-            except ValueError:
-                raise ValueError(f"请填写有限数值：{edit.accessibleName()}。") from None
-            values.append(value)
+        values = [_number(edit) for edit in self.fields.values()]
         if self._source_matrix is not None and all(
                 self.fields[name].text() == self._pose_snapshot[name] for name in ("roll", "pitch", "yaw")):
             matrix = self._source_matrix.copy()
@@ -366,7 +365,6 @@ class CalibrationImportDialog(QDialog):
     def __init__(self, bundle, base=None, theme="dark", parent=None, base_origin=""):
         super().__init__(parent)
         self.setWindowTitle("导入标定 · 选择替换参数")
-        self.resize(680, 430)
         self.bundle, self.base, self.base_origin = bundle, base, base_origin
         self.calibration, self.origin = None, ""
         outer, layout = _scrolling_form(self, 14)
@@ -374,8 +372,8 @@ class CalibrationImportDialog(QDialog):
         self.matrix_controls = {}
         self._keep_components = set()
         unresolved = [(i, doc) for i, doc in enumerate(bundle.documents) if doc.requires_interpretation]
+        fit_dialog(self, 720 if unresolved else 680, 650 if unresolved else 430)
         if unresolved:
-            self.resize(720, 650)
             layout.addWidget(_label("矩阵缺少说明：请选择用途；外参还须指定原始方向与平移单位。相机内参须对应标定图像尺寸。"))
             container = QWidget()
             matrix_layout = QVBoxLayout(container)

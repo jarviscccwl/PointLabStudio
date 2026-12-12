@@ -1,4 +1,5 @@
 param(
+    [string]$CertificatePath,
     [string]$PayloadPath,
     [string]$WorkPath,
     [string]$DistPath
@@ -6,17 +7,20 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-# Optional staging paths keep release verification separate from the installed EXE.
 $work = if ($WorkPath) { $WorkPath } else { Join-Path $root 'build' }
 $dist = if ($DistPath) { $DistPath } else { Join-Path $root 'dist' }
+$releases = Join-Path $root 'PointLabStudio-Releases'
 if (-not [IO.Path]::IsPathRooted($work)) { $work = Join-Path $root $work }
 if (-not [IO.Path]::IsPathRooted($dist)) { $dist = Join-Path $root $dist }
 $work = [IO.Path]::GetFullPath($work)
 $dist = [IO.Path]::GetFullPath($dist)
 $python = Join-Path $root '.venv\Scripts\python.exe'
-$compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-if (-not (Test-Path -LiteralPath $compiler)) { throw 'Windows .NET Framework 4.x compiler was not found.' }
-New-Item -ItemType Directory -Path $work,$dist,(Join-Path $work 'temp') -Force | Out-Null
+if (-not $CertificatePath) {
+    $localCertificate = Join-Path $root 'PointLabStudio-Signing\wenlin.cer'
+    if (Test-Path -LiteralPath $localCertificate) { $CertificatePath = $localCertificate }
+}
+if ($CertificatePath) { $CertificatePath = (Resolve-Path -LiteralPath $CertificatePath).Path }
+New-Item -ItemType Directory -Path $work,(Join-Path $work 'temp') -Force | Out-Null
 $oldTemp, $oldTmp, $oldConfig, $oldGpu = $env:TEMP, $env:TMP, $env:PYINSTALLER_CONFIG_DIR, $env:PYGFX_DATA_DIR
 Push-Location $root
 try {
@@ -27,47 +31,53 @@ try {
     if (-not $PayloadPath) {
         & $python -B -m PyInstaller --noconfirm --clean --workpath (Join-Path $work 'pyinstaller') --distpath (Join-Path $work 'payload') (Join-Path $PSScriptRoot 'PointLabStudio.spec')
         if ($LASTEXITCODE -ne 0) { throw 'PyInstaller build failed.' }
-        $releaseVersion = & $python -B -c "from core import __version__; print(__version__)"
-        if ($LASTEXITCODE -ne 0) { throw 'Could not read the application version.' }
-        $PayloadPath = Join-Path $work "payload\PointLabStudio-v$releaseVersion-Windows-x64.exe"
+        $PayloadPath = Join-Path $work 'payload\PointLabStudio'
     }
-    $payload = Get-Item -LiteralPath $PayloadPath
-    try {
-        $null = [Reflection.AssemblyName]::GetAssemblyName($payload.FullName)
-        throw 'Use the native PyInstaller payload, not an already wrapped release EXE.'
-    } catch [BadImageFormatException] { }
-    $version = $payload.VersionInfo.FileVersion
-    if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'The payload has no valid release version.' }
-    $name = "PointLabStudio-v$version-Windows-x64.exe"
-    $metadata = Join-Path $work 'LauncherVersion.cs'
-    @"
-using System.Reflection;
-[assembly: AssemblyTitle("PointLab Studio")]
-[assembly: AssemblyProduct("PointLab Studio")]
-[assembly: AssemblyVersion("$version.0")]
-[assembly: AssemblyFileVersion("$version")]
-[assembly: AssemblyInformationalVersion("$version")]
-"@ | Set-Content -LiteralPath $metadata -Encoding UTF8
-    $iconPath = Join-Path $work 'pyinstaller\PointLabStudio\app.ico'
-    if (-not (Test-Path -LiteralPath $iconPath)) { throw 'Multi-resolution app.ico is missing. Run a full build first.' }
-    $staging = Join-Path $work $name
-    & $compiler /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ "/out:$staging" "/win32icon:$iconPath" "/resource:$($payload.FullName),PointLabPayload" $metadata (Join-Path $PSScriptRoot 'Launcher.cs')
-    if ($LASTEXITCODE -ne 0) { throw 'Launcher build failed.' }
-    Move-Item -LiteralPath $staging -Destination (Join-Path $dist $name) -Force
-    # Reusing the release filename otherwise leaves Explorer's old icon cached.
-    if (-not ('PointLabShell' -as [type])) {
-        Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class PointLabShell {
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    public static extern void SHChangeNotify(uint eventId, uint flags, string path, IntPtr unused);
-}
-'@
+    $payload = (Resolve-Path -LiteralPath $PayloadPath).Path
+    $version = (Get-Item -LiteralPath (Join-Path $payload 'PointLabStudio.exe')).VersionInfo.FileVersion
+    if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid application version.' }
+    New-Item -ItemType Directory -Path $dist,$releases -Force | Out-Null
+    $icon = Join-Path $work 'pyinstaller\PointLabStudio\app.ico'
+    $framework = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319'
+    $compiler = Join-Path $framework 'csc.exe'
+    $prepare = Join-Path $PSScriptRoot 'windows_files.py'
+    $sign = Join-Path $PSScriptRoot 'Sign-PointLab.ps1'
+    $options = @('/nologo','/codepage:65001','/target:winexe','/platform:x64','/optimize+',
+        "/lib:$framework\WPF", '/r:WindowsBase.dll,PresentationCore.dll,PresentationFramework.dll,System.Xaml.dll',
+        '/r:System.Windows.Forms.dll,System.Drawing.dll,System.IO.Compression.dll', "/win32icon:$icon",
+        "/resource:$work\Header.bmp,Header.bmp", "/resource:$work\Files.txt,Files.txt",
+        "$work\Version.cs", "$PSScriptRoot\InstallerWindow.cs", "$PSScriptRoot\WindowsSetup.cs")
+    & $python -B $prepare $payload $work $version
+    if ($LASTEXITCODE) { throw 'Setup resources failed.' }
+    $uninstaller = Join-Path $work 'Uninstall.exe'
+    & $compiler "/out:$uninstaller" @options
+    if ($LASTEXITCODE) { throw 'Uninstaller compilation failed.' }
+    if ($CertificatePath) {
+        & $sign -Path (Join-Path $payload 'PointLabStudio.exe') -CertificatePath $CertificatePath
+        & $sign -Path $uninstaller -CertificatePath $CertificatePath
     }
-    [PointLabShell]::SHChangeNotify(0x2000, 0x1005, (Join-Path $dist $name), [IntPtr]::Zero)
-    [PointLabShell]::SHChangeNotify(0x8000000, 0x1000, $null, [IntPtr]::Zero)
-    Write-Output "Built: $(Join-Path $dist $name)"
+    & $python -B $prepare $payload $work
+    if ($LASTEXITCODE) { throw 'Application archive failed.' }
+    $name = "PointLabStudio-v$version-Windows-x64-Setup.exe"
+    $setup = Join-Path $releases $name
+    & $compiler "/out:$setup" "/resource:$work\Payload.zip,Payload.zip" @options
+    if ($LASTEXITCODE) { throw 'Installer compilation failed.' }
+    if ($CertificatePath) { & $sign -Path $setup -CertificatePath $CertificatePath }
+    $output = Join-Path $dist $name
+    if ($setup -ne $output) { Move-Item -LiteralPath $setup -Destination $output -Force }
+    $installer = Get-Item -LiteralPath $output
+    & $installer.FullName /quiet /check | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Installer cannot register applications from $dist. Check the release directory." }
+    $packages = $name, "PointLabStudio-v$version-macOS-arm64.dmg", "PointLabStudio-v$version-Ubuntu-amd64.deb"
+    $checksums = foreach ($package in $packages) {
+        $file = Join-Path $dist $package
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $package"
+        }
+    }
+    $checksums | Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Encoding Ascii
+    Write-Output "Built: $($installer.FullName)"
 } finally {
     $env:TEMP, $env:TMP, $env:PYINSTALLER_CONFIG_DIR, $env:PYGFX_DATA_DIR = $oldTemp, $oldTmp, $oldConfig, $oldGpu
     Pop-Location

@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from weakref import WeakKeyDictionary, WeakSet
 
 import numpy as np
-from PySide6.QtCore import QEventLoop, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEventLoop, QSignalBlocker, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMenu,
@@ -244,7 +244,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
     def __init__(self, start_path: str | None = None, theme: str = "dark"):
         super().__init__()
         self.setWindowTitle(tr("PointLab Studio — 点云综合处理平台"))
-        self.setMinimumSize(980, 620)
+        self.setMinimumSize(800, 600)
         self.resize(1280, 820)
         self.setAcceptDrops(True)
 
@@ -296,6 +296,9 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self._connect_signals()
         self._init_recording_session()
         self._init_project_session()
+        self._show_entity(None)
+        self._update_history_buttons()
+        self._refresh_scene()
 
         self.log("PointLab Studio 已启动。拖入采集包、点云、图片或文件夹即可查看。")
         if start_path:
@@ -376,15 +379,13 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         header = ResponsiveHeader()
         lay = header.row
 
-        logo = QLabel("◉")
+        logo = QLabel()
         logo.setObjectName("appLogo")
+        logo.setPixmap(self.windowIcon().pixmap(QSize(22, 22), self.devicePixelRatioF()))
         title = QLabel("PointLab Studio")
         title.setObjectName("appTitle")
-        sub = QLabel("点云综合处理平台")
-        sub.setObjectName("appSub")
         lay.addWidget(logo)
         lay.addWidget(title)
-        lay.addWidget(sub)
         lay.addStretch(1)
 
         self.btn_open = QToolButton()
@@ -449,7 +450,6 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         process_menu.addAction("导出测量 CSV…", self._export_measurements)
         process_menu.addAction("清除测量", self._clear_measurement)
         process_menu.addSeparator()
-        process_menu.addSeparator()
         process_menu.addAction("ICP 配准（点到点）…", self._process_icp)
         process_menu.addAction("ICP 精配准（点到面）…", self._process_icp_plane)
         process_menu.addAction("全局配准（FPFH + RANSAC）…", self._process_global_registration)
@@ -495,7 +495,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self.sld_size.setToolTip("点大小")
         self.lbl_size = QLabel("2.0")
         self.lbl_size.setObjectName("metric")
-        self.lbl_size.setFixedWidth(30)
+        self.lbl_size.setMinimumWidth(30)
         self.lbl_size.setAlignment(Qt.AlignCenter)
 
         self.btn_reset = QToolButton()
@@ -553,6 +553,9 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self.act_grid.setChecked(True)
         self.act_compare = view_menu.addAction("双窗格对比")
         self.act_compare.setCheckable(True)
+        self.act_overview = view_menu.addAction("数据概览")
+        self.act_overview.setCheckable(True)
+        self.act_overview.setChecked(True)
 
         cmap_menu = view_menu.addMenu("色彩映射")
         self._cmap_group = []
@@ -565,7 +568,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         view_menu.addSeparator()
         view_menu.addAction("显示日志 (Ctrl+L)", lambda: self.btn_log.toggle())
         view_menu.addAction("切换主题", self._toggle_theme)
-        view_menu.addAction("快捷键帮助", lambda: self.log(HELP_TEXT))
+        view_menu.addAction("快捷键帮助", self._show_shortcuts)
         view_menu.addAction("关于 PointLab Studio", self._show_about)
         self.btn_view.setMenu(view_menu)
         self.btn_view.setPopupMode(QToolButton.InstantPopup)
@@ -812,6 +815,8 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
                                      if self.frame_browser.secondary is not None else None)
         self.act_compare.toggled.connect(self.frame_browser.compare.setChecked)
         self.frame_browser.compare.toggled.connect(self.act_compare.setChecked)
+        self.act_overview.triggered.connect(self._sync_workspace_panes)
+        self.content_stack.currentChanged.connect(self._sync_browser_controls)
         self.frame_browser.previous_requested.connect(self._prev_entity)
         self.frame_browser.next_requested.connect(self._next_entity)
         self.frame_browser.comparison_changed.connect(self._update_frame_browser)
@@ -834,7 +839,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self.viewport.key_reset_view.connect(self.viewport.reset_view)
         self.viewport.key_cycle_color.connect(self._cycle_color)
         self.viewport.key_toggle_clipbox.connect(self._toggle_clipbox)
-        self.viewport.key_show_help.connect(lambda: self.log(HELP_TEXT))
+        self.viewport.key_show_help.connect(self._show_shortcuts)
         self.viewport.key_point_size.connect(self._adjust_point_size)
         self.viewport.fps_updated.connect(self._on_fps)
         self.viewport.files_dropped.connect(self.open_paths)
@@ -878,6 +883,17 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         else:
             self.viewport.focus_entity(entity)
 
+    def _sync_browser_controls(self):
+        recording = self.content_stack.currentWidget() is self.recording_browser
+        self.content_stack.setMinimumWidth(554 if recording else 0)
+        with QSignalBlocker(self.sld_size):
+            if recording:
+                display = self.recording_browser.cloud_display.size
+                self.sld_size.setRange(round(display.minimum() * 2), round(display.maximum() * 2))
+            else:
+                self.sld_size.setRange(1, 20)
+                self._sync_view_controls(self.scene_panel.current_entity())
+
     def _sync_view_controls(self, entity):
         if (hasattr(self, "recording_browser") and
                 self.content_stack.currentWidget() is self.recording_browser):
@@ -898,6 +914,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
             self.sld_size.setValue(int(entity.point_size * 2))
             self.lbl_size.setText(f"{entity.point_size:.1f}")
         for act in getattr(self, "_cmap_group", []):
+            act.setEnabled(enabled)
             act.setChecked(bool(entity is not None and act.data() == entity.colormap))
         self._sync_guard = False
 
@@ -1085,6 +1102,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         if self._scene_box_tool is None:
             from ui.widgets.scene_box import SceneBoxController
             self._scene_box_tool = SceneBoxController(self)
+            self._scene_box_tool.closed.connect(lambda: self._on_mode_changed(""))
         if not self._scene_box_tool.start():
             self._sync_guard = True
             self.btn_box_select.setChecked(False)
@@ -1155,7 +1173,8 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         if total:
             self.status_mode.setText(
                 f"● 已选 {total:,} 点（{len(self._selection)} 片） · Esc 清除")
-            self._flash_status(f"已选 {total:,} 个点")
+        else:
+            self.status_mode.setText(self._mode_status_text())
         for act in (getattr(self, "act_extract_selection", None),
                     getattr(self, "act_delete_selection", None)):
             if act is not None:
@@ -1404,6 +1423,13 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         current = self.scene_panel.current_entity()
         index = self.entities.index(current) if current in self.entities else -1
         self.frame_browser.set_current(current, index, len(self.entities))
+        populated = bool(self.entities or self.meshes)
+        self.viewport.set_grid_visible(populated and self.act_grid.isChecked())
+        if not self.entities:
+            self.viewport.empty_label.setText("拖入文件或文件夹")
+        browser = self.frame_browser
+        for widget in (browser.previous, browser.position, browser.next, browser.compare):
+            widget.setVisible(populated or browser.compare.isChecked())
         self.frame_browser.set_reference(self._reference_entity())
         self._schedule_frame_loads()
 
@@ -2106,13 +2132,16 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self._refresh_scene()
 
     def _adjust_point_size(self, delta: float):
+        maximum = self.sld_size.maximum() / 2
         for e in self.entities:
-            e.point_size = min(max(e.point_size + delta, 0.5), 10.0)
-        self._show_entity(self.scene_panel.current_entity())
-        if self.entities:
-            self.lbl_size.setText(f"{self.entities[0].point_size:.1f}")
-            self.log(f"点大小: {self.entities[0].point_size:.1f}")
+            e.point_size = min(max(e.point_size + delta, 0.5), maximum)
+        current = self.scene_panel.current_entity()
+        self._sync_view_controls(current)
+        if current is not None:
+            self.overview.v_pointsize.setText(f"{current.point_size:.1f}  px")
+            self.log(f"点大小: {current.point_size:.1f}")
         self.viewport.set_point_size()
+        self.frame_browser.set_reference(self._reference_entity())
 
     # ================= 裁剪范围 =================
     def _toggle_clipbox(self):
@@ -2388,8 +2417,12 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
                 "box": "● 框选中：拖拽矩形选择点（Esc 退出）"}.get(mode, "")
 
     def _flash_status(self, text: str, msec: int = 2600):
+        def restore():
+            if self.status_mode.text() == text:
+                self.status_mode.setText(self._mode_status_text())
+
         self.status_mode.setText(text)
-        QTimer.singleShot(msec, self, lambda: self.status_mode.setText(self._mode_status_text()))
+        QTimer.singleShot(msec, self, restore)
 
     def _remove_entity_now(self, entity: CloudEntity):
         thread = self._threads.get(entity.path)
@@ -3027,6 +3060,26 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
     def _toggle_log(self, checked: bool):
         self.log_view.setVisible(checked)
 
+    def _show_shortcuts(self):
+        self.btn_log.setChecked(True)
+        self.log(HELP_TEXT)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        narrow = self.width() < 980
+        if not event.oldSize().isValid() or (event.oldSize().width() < 980) != narrow:
+            self.scene_panel.setMinimumWidth(218 if narrow else 250)
+            self.act_overview.setChecked(not narrow)
+            self._sync_workspace_panes()
+
+    def _sync_workspace_panes(self):
+        available = (self.content_stack.currentWidget() is self.frame_browser
+                     and bool(self.entities or self.meshes))
+        self.act_overview.setEnabled(available)
+        show_overview = available and self.act_overview.isChecked()
+        self.overview_scroll.setVisible(show_overview)
+        self.scene_panel.setVisible(not show_overview or self.width() >= 980)
+
     def _refresh_scene(self):
         for entity in self.entities:
             self.scene_panel.update_entity(entity)
@@ -3042,6 +3095,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self.status_fps.setText(f"{fps:.0f} FPS")
 
     def _update_status(self):
+        self._sync_workspace_panes()
         if self.content_stack.currentWidget() is self.recording_browser:
             browser = self.recording_browser
             total = sum(view.cloud.point_count for view in (browser.left, browser.right) if view.cloud is not None)

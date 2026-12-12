@@ -7,7 +7,7 @@ from __future__ import annotations
 
 # 字体：Inter（风格接近 SF Pro，开源可分发）；中文回退微软雅黑/PingFang SC
 FONTS = {
-    "ui": '"Inter", "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei"',
+    "ui": '"Inter", "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans"',
     "mono": '"JetBrains Mono", "Cascadia Code", "Consolas"',
 }
 
@@ -23,8 +23,8 @@ DARK = {
     "border": "rgba(255, 255, 255, 0.08)",
     "border_strong": "rgba(255, 255, 255, 0.16)",
     "text": "#F5F5F7",
-    "text2": "#98989D",
-    "text3": "#636366",
+    "text2": "#AFB2BA",
+    "text3": "#9296A1",
     "accent": "#0A84FF",
     "accent_hover": "#3395FF",
     "accent_text": "#FFFFFF",

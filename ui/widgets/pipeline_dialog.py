@@ -16,6 +16,8 @@ from core.model.entities import CloudEntity
 from core.commands import (
     Command, commands_from_json, commands_to_json, get_spec, specs,
 )
+from ui.widgets.data_view import ElidedLabel
+from ui.widgets.fit_dialog import fit_dialog
 from ui.widgets.param_dialog import ParamDialog
 
 
@@ -23,7 +25,7 @@ class PipelineDialog(QDialog):
     def __init__(self, parent, entity: CloudEntity):
         super().__init__(parent)
         self.setWindowTitle("处理链")
-        self.setMinimumSize(460, 420)
+        fit_dialog(self, 620, 420)
         self._entity = entity
         self._steps: list[dict] = []
 
@@ -31,8 +33,10 @@ class PipelineDialog(QDialog):
         root.setContentsMargins(16, 14, 16, 12)
         root.setSpacing(10)
 
-        hint = QLabel(f"当前点云：{entity.name}（{entity.point_count:,} 点）\n"
-                      "按顺序执行下列步骤，生成一个新的处理结果点云。")
+        title = ElidedLabel(f"{entity.name}（{entity.point_count:,} 点）")
+        title.setObjectName("title")
+        root.addWidget(title)
+        hint = QLabel("双击步骤编辑参数。运行后将依次处理并生成新点云。")
         hint.setObjectName("dim")
         hint.setWordWrap(True)
         root.addWidget(hint)
@@ -67,16 +71,29 @@ class PipelineDialog(QDialog):
         self.btn_export.clicked.connect(self._export_json)
         for button in (self.btn_remove, self.btn_up, self.btn_down, self.btn_clear,
                        self.btn_import, self.btn_export):
+            button.setAutoDefault(False)
             buttons.addWidget(button)
         buttons.addStretch(1)
         root.addLayout(buttons)
 
         dialog_buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        dialog_buttons.button(QDialogButtonBox.Ok).setText("运行")
+        self.btn_run = dialog_buttons.button(QDialogButtonBox.Ok)
+        self.btn_run.setText("运行")
+        self.btn_run.setObjectName("primary")
         dialog_buttons.button(QDialogButtonBox.Cancel).setText("取消")
         dialog_buttons.accepted.connect(self.accept)
         dialog_buttons.rejected.connect(self.reject)
         root.addWidget(dialog_buttons)
+        self.list.itemSelectionChanged.connect(self._update_actions)
+        self._update_actions()
+
+    def _update_actions(self):
+        row = self._selected_row()
+        self.btn_remove.setEnabled(row >= 0)
+        self.btn_up.setEnabled(row > 0)
+        self.btn_down.setEnabled(0 <= row < len(self._steps) - 1)
+        for button in (self.btn_clear, self.btn_export, self.btn_run):
+            button.setEnabled(bool(self._steps))
 
     # ---------------- 数据 ----------------
     def steps(self) -> list:
@@ -109,9 +126,6 @@ class PipelineDialog(QDialog):
         self.list.setCurrentRow(row)
 
     def _export_json(self):
-        if not self._steps:
-            QMessageBox.information(self, "处理链", "还没有步骤可导出。")
-            return
         path, _ = QFileDialog.getSaveFileName(self, "导出处理链", "pipeline.json",
                                               "JSON 文件 (*.json)")
         if not path:
@@ -180,6 +194,8 @@ class PipelineDialog(QDialog):
                                  for k, v in params.items())
                 label += f"   （{text}）"
             self.list.addItem(label)
+            self.list.item(index).setToolTip(label)
+        self._update_actions()
 
     def _selected_row(self):
         items = self.list.selectedItems()

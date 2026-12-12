@@ -74,6 +74,13 @@ QToolButton:pressed { background: ${panel3}; }
 QToolButton:checked { background: ${selection}; color: ${text}; }
 QToolButton:disabled { color: ${disabled}; }
 QToolButton:focus { outline: 1px solid ${accent}; }
+QToolButton::menu-indicator {
+    image: url(${chevron_icon});
+    subcontrol-position: center right;
+    width: 10px;
+    height: 7px;
+    margin-right: 4px;
+}
 
 /* ---------- 按钮 ---------- */
 QPushButton {
@@ -89,11 +96,12 @@ QPushButton:focus { border-color: ${accent}; }
 QPushButton:disabled { color: ${disabled}; background: ${panel2}; }
 QPushButton#primary {
     background: ${accent};
-    border: none;
+    border: 1px solid transparent;
     color: ${accent_text};
     font-weight: 600;
 }
 QPushButton#primary:hover { background: ${accent_hover}; }
+QPushButton#primary:focus { border-color: ${text}; }
 QPushButton#primary:pressed { background: ${accent}; }
 QPushButton#primary:disabled { background: ${panel2}; color: ${disabled}; }
 
@@ -184,6 +192,7 @@ QTableCornerButton::section { background: ${panel}; border: none; }
 /* ---------- 标签与分组 ---------- */
 QLabel { background: transparent; color: ${text}; }
 QLabel#hint, QLabel#dim { color: ${text2}; font-size: 11px; }
+QLabel#warning { color: ${danger}; }
 QLabel#title { font-size: 15px; font-weight: 600; letter-spacing: -0.3px; }
 QLabel#bigTitle { font-size: 22px; font-weight: 600; color: ${text}; letter-spacing: -0.3px; }
 QGroupBox {
@@ -208,6 +217,7 @@ QCheckBox::indicator {
     background: ${panel2};
 }
 QCheckBox::indicator:hover { border-color: ${accent}; }
+QCheckBox::indicator:focus { border-color: ${accent}; }
 QCheckBox::indicator:checked {
     background: ${accent}; border-color: ${accent}; image: url(${check_icon});
 }
@@ -426,9 +436,9 @@ QCheckBox#sceneCheck::indicator:checked {
 }
 
 /* ---------- 检查器 / 数据概览 ---------- */
-QWidget#inspector { background: ${panel}; border: 1px solid ${border}; border-radius: ${card}px; }
+QWidget#inspector { background: ${panel}; }
 QScrollArea#overviewScroll { background: transparent; border: none; }
-QScrollArea#overviewScroll > QWidget > QWidget { background: transparent; }
+QScrollArea#overviewScroll > QWidget > QWidget { background: ${panel}; }
 QWidget#sectionCard { background: ${panel2}; border-radius: 10px; }
 QWidget#overviewCard { background: ${panel2}; border: 1px solid ${border}; border-radius: 12px; }
 QLabel#cardHead {
@@ -536,7 +546,6 @@ QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
     color: ${disabled};
 }
 QToolButton#headerBtn:checked { color: ${accent}; }
-QLabel#warning { color: ${danger}; }
 QCheckBox::indicator:checked { image: url(${check_icon}); }
 QScrollBar::handle:vertical, QScrollBar::handle:horizontal { background: #959DA9; }
 QLabel#overlayPill {

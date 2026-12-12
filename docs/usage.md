@@ -1,8 +1,6 @@
-# 使用手册
+# PointLab Studio v2.1.1 使用手册
 
-[返回项目首页](../README.md) · [v2.1.0 交付说明](release-v2.1.0-2026-11-10.md) · [v2.1.0 源码](https://github.com/jarviscccwl/PointLabStudio/tree/v2.1.0)
-
-本文对应 v2.1.0，覆盖采集包浏览、传感器融合、三维框选、点云处理与源码构建。标定编辑、区间导出、目标类别、逐帧高亮修复及界面整理均已纳入 `v2.1.0` 版本的 Windows EXE（见 [GitHub Release](https://github.com/jarviscccwl/PointLabStudio/releases/tag/v2.1.0)）。也可从项目根目录运行 `start.bat`。
+[项目首页](../README.md) · [安装与运行](#安装与运行) · [常用快捷键](#常用快捷键) · [设置与排错](#设置与排错)
 
 ## 开始使用
 
@@ -43,7 +41,7 @@
 
 1. 先在「融合」和「时间匹配」中设置标定、投影、赋色、同步容差与偏移，并调整点云视角。
 2. 点击播放条的「选择区间」，拖动时间轴下方的「起」「止」手柄，或直接输入起止帧号。范围包含首尾两帧；选择区间不改变当前定位和播放范围。时间轴获得焦点后，`Tab` 依次切换定位、起点、终点，方向键调整当前手柄，`Esc` 返回定位。
-3. 点击「导出」，选择「时间轴选区」「当前帧」或「全部帧」，并核对起止帧和总帧数。这里的帧号对应主数据流当前导入的浏览范围；「全部帧」也是该范围内的全部帧。
+3. 点击「导出」，选择「时间轴选区」「当前帧」「全部帧」或「自定义区间」。手动修改起止帧后，范围自动切换到「自定义区间」。帧号和「全部帧」均以主数据流当前导入的范围为准。
 4. 选择文件格式、画面内容和需要的动画速度、尺寸，然后点击「命名并保存…」，选择位置并输入自己的文件名。GIF/MP4 只生成一个动画文件；单帧 PNG/PLY/PCD 只生成所选文件。多帧 PNG/PLY/PCD 以输入名称为前缀追加浏览帧号，例如 `路口_000671.png`，直接保存到指定位置，不另建结果文件夹。
 
 | 导出格式 | 保存内容 |
@@ -57,11 +55,11 @@
 
 开启「图像 → 点云赋色」且该帧有可用标定和匹配图像时，点云数据导出只用有效图像采样点覆写 RGB；其余点保留源点云 RGB，源点云没有 RGB 时使用中性灰。附加字段 `image_color_valid` 中，`1` 表示该点采用本帧图像颜色，`0` 表示保留原颜色或中性灰。没有可用图像赋色的帧保留源点云字段。显示用高度、强度、色图仍只影响画面，不作为点云 RGB 导出；原始文件不变。
 
-导出只保存所选格式，不附加 JSON、索引或其他清单；只有选择「PNG 画面＋PLY 点云」时才生成两种文件。已有同名文件时列出冲突并询问是否替换。导出支持取消，结束后恢复原浏览位置与视角；全部编码完成后才保存成品，读取/写入失败或取消会回退本批次并保留原成品。极端情况下如磁盘拒绝恢复，会提示备份所在位置。「导出」右侧菜单的「查看最近导出文件」可在资源管理器中定位成品。
+已有同名文件时，软件会列出冲突并询问是否替换。导出支持取消，结束后会恢复原浏览位置与视角。点击「导出」右侧菜单的「查看最近导出文件」可定位成品。
 
-画面选项随当前数据流调整：只有点云时默认点云画面，只有图像时默认图像画面；没有可用帧的那一侧不会作为可选导出画面。两侧都有数据但某一帧未匹配时，仍会按该帧情况显示占位。
+画面选项随当前数据流调整。两侧同为图像或同为点云时，区间导出使用主视图。单独保存对照帧时，在「导出」右侧菜单选择「导出对照视图当前内容…」。
 
-小窗口中同时打开三视图时，两侧数据流选择会合并到同一行，起止帧输入行按空间自动收起；时间轴手柄、已选范围和导出入口保留。悬停「选择区间」可核对起止帧和总数，在「导出」窗口仍可精确输入；放大窗口或收起三视图后恢复完整排列。
+窗口较窄时，「时间定位」「选择区间」和「导出」移到播放条下方。打开三视图后若起止帧输入行收起，可悬停「选择区间」查看帧号和总数，在「导出」窗口精确输入。
 
 ### 3D 框选、关联前后帧与人工修正
 
@@ -114,7 +112,7 @@
 
 无说明的矩阵不会按形状或文件名猜用途。先选择「相机内参 K」或「雷视外参」：内参须为 3×3，并确认标定图像宽高；外参须为 3×4 或 4×4，并选择原始方向与平移单位（米、厘米或毫米）。反向外参会先按所选单位换算，再转成雷达 → 相机。普通文本矩阵接受空格、逗号分隔和 `#` 注释；NPZ 可用 `K`、`D`、`T_camera_lidar` 等字段名存储，不读取对象数组或 pickle 内容。
 
-标定板配置、HTML 说明及无法识别的文件会列在略过说明中，ZIP 不会解压到采集目录。用户标定包中的 `initial_extrinsics.txt` 可按其明确的相机 TOML 段、方向注释、米制平移和 4×4 矩阵读取，并校验重复参数是否一致；它是初始参数候选，不会代替说明文件指定的 `camera_intrinsics.yaml` 与 `jy_extrinsics.yaml`。其他混合文本若缺少明确方向或结构不符，会提示另存为标准字段文件或纯矩阵后重新导入。
+标定板配置、HTML 说明及无法识别的文件会列在略过说明中。混合文本缺少方向或结构不符时，可另存为标准字段文件或纯矩阵后重新导入。
 
 导入或手动修正后，当前组合使用固定参数，切帧、话题重载与交换窗格不会被包内 CameraInfo 覆盖。想恢复自动匹配时，重新选择包内相机参数即可。「更多 → 保存标定…」导出实际使用的 JSON 标定及来源说明；「更多」中还可查看只读参数详情或清除标定。保存 `.pls` 同样保留修正参数和来源。尚未加载采集数据时填写的内参也可以保存；有未保存修正时，关闭或新建工作区会提醒保存。
 
@@ -189,99 +187,100 @@ TXT/LOG/CSV/TSV/JSON/YAML 可以直接查看；大文本和表格按页读取，
 - **点云消息**：PointCloud2 支持大小端、行/点填充、RGB 和额外字段；PCAP/PCAPNG 当前支持 RoboSense EM4 非压缩 MSOP/DIFOP、多传感器与不完整帧。EM4 双回波取首回波，缺少校准时明确提示使用近似角度。
 - **图像消息**：JPEG/PNG 压缩图像、PNG compressedDepth；raw RGB/BGR/RGBA/BGRA、mono8/16、8UC1/16UC1/32FC1、Bayer8/16、UYVY/YUYV。高位深和浮点深度显示时缩放为可视范围，元数据保留原始编码与缩放说明。
 - **普通图片**：PNG/JPEG/BMP/TIFF/WebP/GIF；动画或多页图片当前读取第一帧。
-- **尚未支持**：其他厂商 PCAP 协议、EM4 压缩/分片 MSOP、RVL 图像压缩、仅有 IDL 的部分 MCAP 动态消息定义。未知消息保留预览与提示。EM4 非零水平角校正存在厂商文档映射歧义，会显示警告；本次提供的四组 PCAP 校准均为零水平偏移。
+- **尚未支持**：其他厂商 PCAP 协议、EM4 压缩/分片 MSOP、RVL 图像压缩、仅有 IDL 的部分 MCAP 动态消息定义。未知消息保留预览与提示。EM4 非零水平角校正存在厂商文档映射歧义，会显示警告。
 - **资源限制**：ROS2 文件级 zstd 压缩由读取库先解压临时存储，该阶段取消可能需要等待。帧读取使用有界缓存；大型文件的首次索引仍需顺序扫描。
 - **采样预览**：大文件可能只加载部分点；此时处理和导出也只包含已加载点，请留意界面提示。
 - **裁剪**：视口裁剪只改变显示。保存框内点请用「工作区 → 导出裁剪内点云」；生成新图层请用「处理 → 盒裁切」。
 - **单位与属性**：坐标按米显示，不自动换算。体素降采样保留颜色和强度均值，其他属性不参与聚合；DBSCAN 超过 15 万点时采用抽样与标签传播。
 - **LAS**：导出为 LAS 1.2，采用毫米精度，分类值限 0–31。LAZ/E57 仅支持读取。
-- **回收站**：系统回收站不可用时会保留未处理文件，不改为永久删除；真实移入与撤销恢复尚需手动验证。
+- **回收站**：系统回收站不可用时，软件会保留未处理文件。
 
 ## 安装与运行
 
-从 [v2.1.0 Release](https://github.com/jarviscccwl/PointLabStudio/releases/tag/v2.1.0) 选择与系统和架构匹配的安装包。四个安装包及校验值见[统一发行记录](release-v2.1.0-platforms-2026-11-10.md)，均无需另外安装 Python。
+选择[对应系统的安装包](../README.md#安装与运行)。安装包内含 Python 运行环境，发布者信息为 `wenlin`。macOS 应用使用临时签名，未经 Apple 公证。
 
-**Windows x64**：双击 EXE，首次启动等待运行库解压；关闭后自动清理本次运行目录。显卡需要支持 Vulkan 或 DirectX 12。
+在安装包所在目录执行对应命令，将输出与发行页的 `SHA256SUMS.txt` 对照。
 
-**macOS ARM64**：仅适用于 Apple Silicon。打开 DMG，将 `PointLabStudio.app` 拖入「应用程序」。沿用原 macOS 发布构建，使用临时签名、未经过 Apple 公证；首次打开可能需要在系统「隐私与安全性」中允许。其构建基线及原始验证记录与 Windows / Ubuntu 不同，见发行记录。删除「应用程序」中的应用即可卸载，个人配置另行保留。
+| 系统 | SHA-256 校验 |
+| --- | --- |
+| Windows PowerShell | `Get-FileHash .\PointLabStudio-v2.1.1-Windows-x64-Setup.exe -Algorithm SHA256` |
+| macOS | `shasum -a 256 PointLabStudio-v2.1.1-macOS-arm64.dmg` |
+| Ubuntu | `sha256sum PointLabStudio-v2.1.1-Ubuntu-amd64.deb` |
+
+### Windows 安装与运行
+
+Windows 10 / 11 x64 的单文件安装程序使用 .NET Framework 4.8 和 WPF。Windows 默认不信任 `wenlin` 的自签名证书，可能显示安全提示。
+
+双击安装程序，选择当前用户可写的空目录，按需勾选桌面快捷方式。安装成功后默认勾选「完成后启动 PointLab Studio」。点击「完成」即可启动。若取消勾选，之后可从开始菜单或安装目录中的 `PointLabStudio.exe` 启动。点云显示需要支持 Vulkan 或 DirectX 12 的显卡驱动。
+
+要完整卸载，重新打开同版本安装包，选中原安装目录，点击「卸载现有版本」。也可直接运行安装目录中的 `Uninstall.exe`，关闭后删除留下的卸载程序。
+
+### macOS 安装与运行
+
+适用于搭载 Apple Silicon 的 Mac，系统版本为 macOS 14 或更高。打开 DMG，将 `PointLabStudio.app` 拖入「应用程序」或自选目录，再从目标目录启动。卸载时将应用移到废纸篓。
 
 ### Ubuntu 安装与运行
 
-以 **Ubuntu 22.04 / glibc 2.35** 为最低基线，验证范围为 **22.04 和 24.04**，提供 amd64（x86_64）与 arm64（aarch64）两种包。不适用于 Ubuntu 20.04、32 位 x86 或 ARM32；其他发行版尚未验证。
-
-先用 `dpkg --print-architecture` 查看架构，再在下载目录执行匹配的一条命令：
+Ubuntu 22.04 / 24.04 amd64 可通过 APT 安装到 `/opt/pointlabstudio`。APT 从软件源补齐系统依赖，点云显示需要 Vulkan 驱动。
 
 ```bash
-# Intel / AMD 64 位
-sudo apt install ./PointLabStudio-v2.1.0-Ubuntu-amd64.deb
-
-# 64 位 ARM
-sudo apt install ./PointLabStudio-v2.1.0-Ubuntu-arm64.deb
+sudo apt install ./PointLabStudio-v2.1.1-Ubuntu-amd64.deb
+pointlabstudio
 ```
 
-APT 会补齐系统依赖，首次安装需要可用的软件源。安装后从应用菜单打开，或执行 `pointlabstudio`，也可传入路径，例如 `pointlabstudio "/home/user/采集数据"`。包内不包含设备专用显卡驱动，点云显示需要可用的 Vulkan 驱动；ARM64 通过架构仿真验证，未在物理 ARM 电脑上验证。
+安装后也可从应用菜单启动。卸载命令为 `sudo apt remove pointlabstudio`。
 
-升级时安装同架构的新包。卸载使用 `sudo apt remove pointlabstudio`；个人设置保留在 `~/.pointlabstudio/`，不会删除原始数据。可以用 `sha256sum --ignore-missing -c SHA256SUMS.txt` 校验当前目录中已下载的安装包。
+使用自选目录时，先自行安装 DEB 所列的系统依赖，再解包运行。这种方式由用户管理文件，应用菜单和 APT 不会登记这份副本。
+
+```bash
+target="$HOME/Applications/PointLabStudio"
+dpkg-deb -x ./PointLabStudio-v2.1.1-Ubuntu-amd64.deb "$target"
+"$target/opt/pointlabstudio/PointLabStudio"
+```
 
 ## 从源码运行
 
-推荐 Python 3.12。在 PowerShell 中获取固定版本并安装依赖：
+使用 Python 3.12，在项目根目录配置虚拟环境。Windows 参见[首页的 PowerShell 命令](../README.md#从源码运行)。在 macOS 或 Ubuntu 上运行以下命令。
 
-```powershell
-git clone --branch v2.1.0 https://github.com/jarviscccwl/PointLabStudio.git
-cd PointLabStudio
-py -3.12 -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\start.bat
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python run.py
 ```
 
-之后双击 `start.bat` 即可。源码读取 LAZ/E57 需额外安装 `laspy lazrs pye57`，发布包已包含这些依赖。
-
-```powershell
-# 直接打开文件或目录
-.venv\Scripts\python.exe run.py "D:\点云目录"
-# 查看批处理命令行帮助
-.venv\Scripts\python.exe -m apps.cli --help
-```
+激活虚拟环境后，可用 `python run.py "数据目录"` 直接打开文件或目录，用 `python -m apps.cli --help` 查看批处理命令。源码读取 LAZ / E57 需安装 `laspy lazrs pye57`。
 
 ## 构建发布包
 
-成品输出到 `dist/`，`build/` 仅存放中间文件。版本由 `core/__init__.py` 定义。
+安装包版本取自 `core/__init__.py`，构建中间文件位于 `build/`。
 
-**Windows x64**：在上述源码环境中执行：
+### Windows x64
+
+在项目根目录执行以下命令。脚本使用 `.venv` 中的 PyInstaller 生成应用目录，再将应用文件嵌入 WPF 安装程序。
 
 ```powershell
 .venv\Scripts\python.exe -m pip install -r requirements-build.txt
-powershell -ExecutionPolicy Bypass -File packaging/build.ps1
+.\packaging\build.ps1
 ```
 
-**Ubuntu / macOS Apple Silicon**：在对应系统、架构的 Python 3.12 虚拟环境中执行。Ubuntu DEB 应在 **22.04** 环境构建，以保留兼容性：
+脚本在 `PointLabStudio-Releases\` 生成安装程序，移到 `dist\` 后检查安装权限，并为目录中的同版本安装包生成 `SHA256SUMS.txt`。可用 `-DistPath` 指定输出目录。
+
+脚本读取项目内的 `PointLabStudio-Signing\wenlin.cer`，也可用 `-CertificatePath` 指定公开证书路径。签名需要 Windows SDK 的 SignTool，当前用户的 `CurrentUser\My` 证书存储区中需有对应私钥。未提供证书时生成未签名的测试包。
+
+### macOS 和 Ubuntu
+
+在 Apple Silicon Mac 或 Ubuntu 22.04 amd64 上激活 Python 3.12 虚拟环境，运行以下命令生成 DMG 或 DEB。
 
 ```bash
 python -m pip install -r requirements-build.txt
 python packaging/build-native.py
 ```
 
-Ubuntu 默认生成 `.deb` 及 SHA-256 校验文件，安装到 `/opt/pointlabstudio` 并提供启动命令和桌面图标。构建会逐个检查 ELF 架构和 glibc 要求，高于 glibc 2.35 时拒绝输出。传入 `--format tar.gz` 可生成解压包。Linux 使用系统 `libstdc++6` / `libgcc-s1`，避免旧包内 C++ 运行库覆盖较新系统的显卡驱动依赖。
-
-Ubuntu 系统依赖见 [Dockerfile.linux](../packaging/Dockerfile.linux)。构建环境固定 Python 3.12.12；Linux 使用 Qt 6.7.3 以兼容 Ubuntu 22.04 ARM64，Windows/macOS 的依赖选择保持原版。macOS 需在 Apple Silicon Mac 上构建，生成 `.dmg`；脚本未配置开发者签名或公证。
-
-Windows 也可用 Docker Desktop 的 Linux 容器在本地构建 Ubuntu 包。以下命令生成 x86_64 包；将两处 `linux/amd64` 换为 `linux/arm64`、两处标签后缀 `amd64` 换为 `arm64` 即可构建 ARM64 包：
-
-```powershell
-docker build --platform linux/amd64 -f packaging/Dockerfile.linux -t pointlab-build:v2.1.0-amd64 .
-docker run --rm --platform linux/amd64 --mount "type=bind,source=$($PWD.Path),target=/workspace" pointlab-build:v2.1.0-amd64
-```
-
-也可在安装了 QEMU 架构模拟支持的 Linux 环境中使用 Podman 执行等价命令。`--work-dir` 与 `--dist-dir` 可分别指定过程目录和输出目录，`--payload` 可重新打包已有的 Linux onedir。构建镜像支持 `UBUNTU_MIRROR`、`PYTHON_MIRROR` 和 `WHEELHOUSE`；普通联网构建无需设置。`WHEELHOUSE` 应指向构建容器可访问的 wheel 文件下载页面，或已经准备在自定义基础镜像内的依赖目录；主机文件夹不会随此参数自动挂载。
+Ubuntu 构建依赖见 [Dockerfile.linux](../packaging/Dockerfile.linux)。脚本会检查 ELF 架构和 glibc 2.35 兼容性。
 
 ## 设置与排错
 
-- **日志**：界面底部「日志」显示操作错误；启动日志为配置目录下的 `logs/pointlab.log`。
-- **配置目录**：Windows 默认 `%APPDATA%\PointLabStudio\`，其他系统默认 `~/.pointlabstudio/`；可用 `POINTLAB_HOME` 指定。Windows EXE 在默认位置不可写时会尝试其他位置，包括 EXE 旁的 `.PointLabStudio/`。
-- **无法启动或渲染**：先查看日志，再检查目录写入权限和显卡驱动。源码环境缺依赖时，重新安装 `requirements.txt`。
-- **EXE 图标仍是旧样式**：关闭并重新打开文件夹；构建脚本会主动通知 Windows 刷新图标缓存。
+Windows 默认配置目录为 `%APPDATA%\PointLabStudio\`，macOS 和 Ubuntu 为 `~/.pointlabstudio/`。环境变量 `POINTLAB_HOME` 可指定其他目录。
 
-代码目录：`apps/` 入口、`core/` 数据与算法、`ui/` 界面、`resources/` 图标、`packaging/` 构建、`tests/` 测试。
-
-使用说明与验证记录可从 [文档目录](README.md) 查阅。历史记录中的本机路径、分支和成品状态保留当时情况；当前版本的获取和使用方式以本页为准。
+界面底部「日志」显示操作错误。无法启动或渲染时，查看配置目录下的 `logs/pointlab.log`，检查目录写入权限和显卡驱动。

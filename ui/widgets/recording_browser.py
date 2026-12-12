@@ -349,12 +349,13 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
         self.play.setChecked(False)
         entry = self.entry(self.primary.currentData())
         count = len(entry.frames) if entry else 0
-        self.position.blockSignals(True)
-        self.position.setRange(1, max(count, 1))
-        self.position.setValue(1)
-        self.position.blockSignals(False)
-        self.slider.setRange(0, max(count - 1, 0))
-        self.slider.setSelection(0, max(count - 1, 0))
+        with QSignalBlocker(self.position), QSignalBlocker(self.slider):
+            self.position.setRange(1, max(count, 1))
+            self.position.setValue(1)
+            self.slider.setRange(0, max(count - 1, 0))
+            self.slider.setValue(0)
+            self.slider.setSelection(0, self.slider.maximum())
+        self._last_requested_position = self._navigation_direction = 1
         self.range_button.setChecked(False)
         self._range_changed(*self.slider.selection())
         self.total.setText(f"/ {count:,}")
@@ -365,6 +366,7 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
         if entry:
             self.stream_selected.emit(entry.key)
         self._update_transport()
+        self._fit_transport()
         self._configuration_changed()
 
     def _choose_comparison(self, primary):
@@ -775,7 +777,8 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
                 camera_index = camera_entry.frames[0].index
             else:
                 image_time = timestamp
-                if secondary and secondary.stream.kind == "image" and match:
+                if (entry.stream.kind != "image" and secondary
+                        and secondary.stream.kind == "image" and match):
                     secondary_ref = next(
                         frame for frame in secondary.frames if frame.index == match[0]
                     )
@@ -949,7 +952,7 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
                     frame, entry.label, pixels if frame.kind == "image" else None,
                     colors=colors, point_size=projection_style["size"], opacity=projection_style["opacity"],
                     source_key=entry.key,
-                    prepared_image=prepared_images[0] if prepared_images and frame.kind == "image" else None,
+                    prepared_image=prepared_images.pop() if prepared_images and frame.kind == "image" else None,
                 )
                 view.set_page_state(
                     self._page_positions.get(entry.key, 0) + 1,
@@ -1458,6 +1461,7 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
         self._building = False
         self._update_context_controls()
         self._update_transport()
+        self._fit_transport()
         if entry:
             self.stream_selected.emit(entry.key)
         self._request_frame()

@@ -36,8 +36,9 @@ from ui.widgets.image_annotations import ImageAnnotationLayer
 
 class ElidedLabel(QLabel):
     """Keep long topic names readable without forcing a wider window."""
-    def __init__(self, text="", parent=None):
+    def __init__(self, text="", parent=None, *, elide=Qt.ElideRight):
         super().__init__(parent)
+        self._elide_mode = elide
         self._full_text = text
         self.setTextFormat(Qt.PlainText)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
@@ -56,7 +57,7 @@ class ElidedLabel(QLabel):
         self.setText("")
 
     def _elide(self):
-        super().setText(self.fontMetrics().elidedText(self._full_text, Qt.ElideRight,
+        super().setText(self.fontMetrics().elidedText(self._full_text, self._elide_mode,
                                                      max(0, self.contentsRect().width())))
 
     def resizeEvent(self, event):

@@ -1,15 +1,15 @@
-"""E20：颜色条 + 直方图 + 手动颜色范围（标量场可视化）。"""
+"""点云色带、直方图与显示范围。"""
 
 from __future__ import annotations
 
 import numpy as np
-from PySide6.QtCore import QRectF, Signal
+from PySide6.QtCore import QRectF, Signal, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
     QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from core.color.colormaps import sample_colormap
+from core.color.colormaps import rgb_has_color, sample_colormap
 
 
 def field_values(entity, name: str):
@@ -21,7 +21,7 @@ def field_values(entity, name: str):
     field = entity.field(name)
     if field is None:
         return None
-    data = np.asarray(field.data)
+    data = np.asarray(field)
     if data.ndim != 1:
         return None
     return data.astype(np.float64, copy=False)
@@ -73,13 +73,11 @@ class _GradientCanvas(QWidget):
             peak = float(np.max(self._hist)) or 1.0
             base = rect.bottom() - 2
             h_avail = rect.height() * 0.52
-            pen = QPen(QColor("#005FCC") if light else QColor(120, 170, 230, 150), 1)
-            painter.setPen(pen)
+            color = QColor(0, 95, 204, 170) if light else QColor(120, 180, 250, 190)
             w = rect.width() / n
             for i, value in enumerate(self._hist):
                 h = h_avail * float(value) / peak
-                painter.drawLine(int(rect.left() + i * w), int(base),
-                                 int(rect.left() + i * w), int(base - h))
+                painter.fillRect(QRectF(rect.left() + i * w, base - h, max(1, w - 1), h), color)
 
         painter.setPen(QPen(QColor("#959DA9") if light else QColor(255, 255, 255, 40), 1))
         painter.drawRect(rect)
@@ -107,6 +105,9 @@ class ColorbarPanel(QWidget):
 
         self.combo = QComboBox()
         self.combo.setObjectName("headerCombo")
+        self.combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.combo.view().setTextElideMode(Qt.ElideMiddle)
+        self.combo.setPlaceholderText("选择标量场")
         self.combo.setToolTip("选择用于着色的标量场")
         self.combo.currentIndexChanged.connect(self._on_field_changed)
         root.addWidget(self.combo)
@@ -114,19 +115,21 @@ class ColorbarPanel(QWidget):
         self.canvas = _GradientCanvas(self)
         root.addWidget(self.canvas)
 
-        row = QWidget()
+        self.range_row = row = QWidget()
         lay = QHBoxLayout(row)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(4)
         self.spin_min = QDoubleSpinBox()
         self.spin_max = QDoubleSpinBox()
-        for spin in (self.spin_min, self.spin_max):
+        for spin, caption in ((self.spin_min, "颜色下限"), (self.spin_max, "颜色上限")):
             spin.setMinimumWidth(60)
             spin.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             spin.setDecimals(3)
             spin.setRange(-1e12, 1e12)
             spin.setSingleStep(0.1)
-            spin.setToolTip("手动颜色范围下界/上界")
+            spin.setKeyboardTracking(False)
+            spin.setToolTip(caption)
+            spin.setAccessibleName(caption)
             lay.addWidget(spin, 1)
         self.btn_auto = QPushButton("自动")
         self.btn_auto.setObjectName("headerBtn")
@@ -139,8 +142,8 @@ class ColorbarPanel(QWidget):
         self.lbl_stats.setWordWrap(True)
         root.addWidget(self.lbl_stats)
 
-        self.spin_min.editingFinished.connect(self._on_range_edited)
-        self.spin_max.editingFinished.connect(self._on_range_edited)
+        self.spin_min.valueChanged.connect(self._on_range_edited)
+        self.spin_max.valueChanged.connect(self._on_range_edited)
         self.btn_auto.clicked.connect(self._on_auto_clicked)
 
     # ---------------- 外部接口 ----------------
@@ -149,7 +152,8 @@ class ColorbarPanel(QWidget):
         self._updating = True
         try:
             self.combo.clear()
-            if entity is None:
+            self.setVisible(entity is not None and entity.point_count > 0)
+            if entity is None or not entity.point_count:
                 self.lbl_stats.setText("—")
                 self.canvas.set_data(None, None)
                 return
@@ -157,9 +161,17 @@ class ColorbarPanel(QWidget):
                                   and np.ndim(getattr(entity.fields[n], "data", None)) == 1]
             for name in names:
                 self.combo.addItem("高度 (Z)" if name == "height" else name, name)
-            current = entity.color_field or (names[1] if len(names) > 1 else "height")
-            idx = self.combo.findData(current)
-            self.combo.setCurrentIndex(max(0, idx))
+            mode = entity.color_mode
+            current = "height"
+            if mode == "field" and len(names) > 1:
+                current = entity.color_field if entity.color_field in names else names[1]
+            elif (mode == "none" or (mode == "rgb" and "rgb" in entity.fields)
+                  or (mode == "label" and "labels" in entity.fields)
+                  or (mode == "auto" and rgb_has_color(entity.field("rgb")))):
+                current = None
+            elif mode in ("intensity", "auto") and "intensity" in names:
+                current = "intensity"
+            self.combo.setCurrentIndex(self.combo.findData(current) if current else -1)
             self.refresh()
         finally:
             self._updating = False
@@ -168,7 +180,11 @@ class ColorbarPanel(QWidget):
         entity = self._entity
         if entity is None:
             return
-        name = self.combo.currentData() or "height"
+        name = self.combo.currentData()
+        for widget in (self.canvas, self.range_row, self.lbl_stats):
+            widget.setVisible(bool(name))
+        if not name:
+            return
         values = field_values(entity, name)
         if values is None or not len(values):
             self.lbl_stats.setText("该字段没有可显示的数值")

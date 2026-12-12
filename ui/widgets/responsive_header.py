@@ -1,6 +1,6 @@
 """宽度不足时将视图工具换到第二行，保留控件的正常尺寸。"""
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import QHBoxLayout, QLayout, QSizePolicy, QVBoxLayout, QWidget
 
 
@@ -16,7 +16,7 @@ class ResponsiveHeader(QWidget):
         self.primary.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.row = QHBoxLayout(self.primary)
         self.row.setContentsMargins(0, 0, 0, 0)
-        self.row.setSpacing(6)
+        self.row.setSpacing(4)
         self.row.setSizeConstraint(QLayout.SetNoConstraint)
         root.addWidget(self.primary)
         self.secondary = QWidget()
@@ -33,9 +33,15 @@ class ResponsiveHeader(QWidget):
         self._separator = separator
         self._tools_index = self.row.indexOf(tools)
         self.ensurePolished()
-        tools.setFixedSize(tools.sizeHint())
-        self._wide_width = self.row.sizeHint().width() + 28
+        tools.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        tools.installEventFilter(self)
+        self.primary.installEventFilter(self)
         self._adapt()
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.LayoutRequest:
+            self._adapt()
+        return super().eventFilter(watched, event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -44,7 +50,12 @@ class ResponsiveHeader(QWidget):
     def _adapt(self):
         if self._tools is None:
             return
-        compact = self.width() < self._wide_width
+        margins = self.layout().contentsMargins()
+        width = self.row.sizeHint().width() + margins.left() + margins.right()
+        if self._compact:
+            width += (self._tools.sizeHint().width() + self._separator.sizeHint().width()
+                      + 2 * self.row.spacing())
+        compact = self.width() < width
         if compact == self._compact:
             return
         self._compact = compact

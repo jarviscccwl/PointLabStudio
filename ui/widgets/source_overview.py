@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.recording_tasks import RecordingTask
+from ui.widgets.fit_dialog import fit_dialog
 from ui.widgets.smooth_progress import SmoothProgressBar
 
 KIND_LABELS = {
@@ -60,9 +61,9 @@ class SourceOverviewDialog(QDialog):
         self._time_origin_ns = None
         self._filter_expansion = None
         self._scan_error = None
+        self._input_error = False
         self.setWindowTitle("数据包概览 · 选择要查看的内容")
-        self.resize(900, 600)
-        self.setMinimumSize(720, 500)
+        fit_dialog(self, 900, 600)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
@@ -104,10 +105,11 @@ class SourceOverviewDialog(QDialog):
             button.setAutoDefault(False)
             button.setToolTip("仅更改当前筛选结果，保留隐藏项的选择")
             selection_row.addWidget(button)
-        selection_row.addStretch(1)
         self.selection_summary = QLabel()
         self.selection_summary.setObjectName("dim")
-        selection_row.addWidget(self.selection_summary)
+        self.selection_summary.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.selection_summary.setWordWrap(True)
+        selection_row.addWidget(self.selection_summary, 1)
         self.details_toggle = QPushButton("内容详情")
         self.details_toggle.setCheckable(True)
         self.details_toggle.setAutoDefault(False)
@@ -129,10 +131,8 @@ class SourceOverviewDialog(QDialog):
         self.tree.setHeaderLabels(["数据源 / 话题", "类型", "数量"])
         self.tree.header().setStretchLastSection(False)
         self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.tree.header().setSectionResizeMode(1, QHeaderView.Fixed)
-        self.tree.header().setSectionResizeMode(2, QHeaderView.Fixed)
-        self.tree.setColumnWidth(1, 74)
-        self.tree.setColumnWidth(2, 90)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.tree.header().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self.tree.setUniformRowHeights(True)
         self.tree.setTextElideMode(Qt.ElideMiddle)
         self.tree.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -149,6 +149,7 @@ class SourceOverviewDialog(QDialog):
         detail_title.setObjectName("dim")
         detail_layout.addWidget(detail_title)
         self.details = QPlainTextEdit()
+        self.details.document().setDocumentMargin(10)
         self.details.setReadOnly(True)
         self.details.setAccessibleName("所选数据源或话题的详情")
         self.details.setMinimumWidth(0)
@@ -233,6 +234,8 @@ class SourceOverviewDialog(QDialog):
         actions.addWidget(self.buttons)
         layout.addLayout(actions)
         self.mode.currentIndexChanged.connect(self._range_visibility)
+        for spin in (self.first, self.last, self.start_seconds, self.end_seconds):
+            spin.valueChanged.connect(self._clear_input_error)
         self.search.textChanged.connect(self._apply_filter)
         self.kind_filter.currentIndexChanged.connect(self._apply_filter)
         self.select_visible_button.clicked.connect(lambda: self._select_visible(True))
@@ -343,6 +346,7 @@ class SourceOverviewDialog(QDialog):
     def _item_changed(self, item, column):
         if column != 0:
             return
+        self._clear_input_error()
         with QSignalBlocker(self.tree):
             if item.parent() is None and item.childCount():
                 state = item.checkState(0)
@@ -396,6 +400,7 @@ class SourceOverviewDialog(QDialog):
         self._update_selection_summary()
 
     def _select_visible(self, selected):
+        self._clear_input_error()
         with QSignalBlocker(self.tree):
             for index in range(self.tree.topLevelItemCount()):
                 root = self.tree.topLevelItem(index)
@@ -496,6 +501,7 @@ class SourceOverviewDialog(QDialog):
         return result
 
     def _range_visibility(self):
+        self._clear_input_error()
         mode = self.mode.currentData()
         self.range_controls.setVisible(mode != "all")
         self.first.setVisible(mode == "frames")
@@ -561,13 +567,14 @@ class SourceOverviewDialog(QDialog):
             return
         selected = self.selection()
         if not selected["sources"]:
-            self._set_status("请至少选择一个数据流。未识别的文件可先统计准确帧数。")
+            self._set_status("请至少选择一个数据流。未识别的文件可先统计准确帧数。", input_error=True)
             return
         bounds = selected["range"]
         if (bounds["mode"] == "frames" and bounds["last"] < bounds["first"]) or (
             bounds["mode"] == "time" and bounds["end_seconds"] < bounds["start_seconds"]
         ):
-            self._set_status("结束位置应大于或等于开始位置。")
+            self._set_status("结束位置应大于或等于开始位置。", input_error=True)
+            (self.last if bounds["mode"] == "frames" else self.end_seconds).setFocus()
             return
         super().accept()
 
@@ -580,7 +587,7 @@ class SourceOverviewDialog(QDialog):
         chosen = self._checked_sources(include_unknown=True)
         sources = [source for source in self.sources if source.path in chosen]
         if not sources:
-            self._set_status("请先勾选需要统计的数据流或未识别的文件。")
+            self._set_status("请先勾选需要统计的数据流或未识别的文件。", input_error=True)
             return
 
         def scan(cancel, progress, detail):
@@ -657,7 +664,12 @@ class SourceOverviewDialog(QDialog):
         if self._reject_pending:
             super().reject()
 
-    def _set_status(self, message):
+    def _clear_input_error(self):
+        if self._input_error:
+            self._set_status("")
+
+    def _set_status(self, message, *, input_error=False):
+        self._input_error = input_error
         self.status.setText(message)
         self.status.setVisible(bool(message))
 

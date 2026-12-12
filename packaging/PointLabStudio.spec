@@ -22,7 +22,7 @@ version = next(ast.literal_eval(node.value) for node in version_tree.body
                if isinstance(node, ast.Assign) and any(
                    isinstance(target, ast.Name) and target.id == "__version__" for target in node.targets))
 version_tuple = tuple(map(int, version.split("."))) + (0,)
-name = f"PointLabStudio-v{version}-Windows-x64"
+name = "PointLabStudio"
 
 # Windows ICO can embed a PNG; render the shared SVG without an image editor dependency.
 from PySide6.QtCore import QBuffer, QIODevice, Qt
@@ -49,7 +49,7 @@ for size in sizes:
     offset += len(png)
 icon = Path(CONF["workpath"]) / "app.ico"
 icon.write_bytes(struct.pack("<HHH", 0, 1, len(sizes)) + b"".join(entries) + b"".join(images))
-datas = [(str(root / "resources"), "resources")]
+datas = [(str(root / "resources" / pattern), "resources") for pattern in ("*.svg", "*.png")]
 for package in ("pygfx.data_files", "pygfx.renderers.wgpu.wgsl", "wgpu", "dash", "plotly"):
     datas += collect_data_files(package)
 for package in ("open3d", "numpy", "scipy", "pygfx", "wgpu", "rendercanvas", "laspy", "pye57", "dash", "plotly"):
@@ -68,6 +68,7 @@ a = Analysis(
     [str(root / "run.py")],
     pathex=[str(root)],
     hookspath=[str(root / "packaging" / "hooks")],
+    runtime_hooks=[str(root / "packaging" / "hooks" / "pyi_rth_freetype.py")],
     binaries=binaries,
     datas=datas,
     hiddenimports=[
@@ -89,7 +90,7 @@ version_info = VSVersionInfo(
     ffi=FixedFileInfo(filevers=version_tuple, prodvers=version_tuple,
                       mask=0x3F, flags=0, OS=0x40004, fileType=1, subtype=0, date=(0, 0)),
     kids=[StringFileInfo([StringTable("040904B0", [
-        StringStruct("CompanyName", "PointLab Studio"),
+        StringStruct("CompanyName", "wenlin"),
         StringStruct("FileDescription", "PointLab Studio - Point Cloud Workstation"),
         StringStruct("FileVersion", version),
         StringStruct("ProductName", "PointLab Studio"),
@@ -98,7 +99,8 @@ version_info = VSVersionInfo(
     ])]), VarFileInfo([VarStruct("Translation", [1033, 1200])])],
 )
 exe = EXE(
-    pyz, a.scripts, a.binaries, a.datas, [],
+    pyz, a.scripts, [], exclude_binaries=True,
     name=name, debug=False, bootloader_ignore_signals=False,
     strip=False, upx=False, console=False, version=version_info, icon=str(icon),
 )
+collection = COLLECT(exe, a.binaries, a.datas, name=name, strip=False, upx=False)

@@ -19,17 +19,20 @@ def fit_window_to_screen(window):
     from PySide6.QtWidgets import QApplication
 
     screen = window.screen() or QApplication.primaryScreen()
-    if screen is None:
+    if screen is None or window.isMaximized() or window.isFullScreen():
         return
+    window.winId()
     available = screen.availableGeometry()
-    geometry = window.frameGeometry()
-    width = min(geometry.width(), available.width())
-    height = min(geometry.height(), available.height())
-    left = max(available.left(), min(geometry.left(), available.right() - width + 1))
-    top = max(available.top(), min(geometry.top(), available.bottom() - height + 1))
+    margins = window.windowHandle().frameMargins()
+    width = min(window.width(), available.width() - margins.left() - margins.right())
+    height = min(window.height(), available.height() - margins.top() - margins.bottom())
     window.setMinimumSize(min(window.minimumWidth(), width),
                           min(window.minimumHeight(), height))
-    window.setGeometry(left, top, width, height)
+    window.resize(width, height)
+    frame = window.frameGeometry()
+    left = min(frame.left(), available.right() - frame.width() + 1)
+    top = min(frame.top(), available.bottom() - frame.height() + 1)
+    window.move(max(available.left(), left), max(available.top(), top))
 
 
 def main(argv=None):

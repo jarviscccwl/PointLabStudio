@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.theme import get_theme
+from ui.theme.icons import make_icon
 from ui.widgets.data_view import DataView, ElidedLabel
 from ui.widgets.calibration_controls import CalibrationPanel
 from ui.widgets.cloud_display_controls import CloudDisplayPanel
@@ -186,6 +187,7 @@ class RecordingChromeMixin:
 
         self.transport = QFrame()
         self.transport.setObjectName("recordingTransport")
+        self.transport.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self._compact_controls = False
         bottom = QVBoxLayout(self.transport)
         bottom.setContentsMargins(10, 8, 10, 7)
@@ -216,19 +218,19 @@ class RecordingChromeMixin:
         range_layout.addWidget(self.range_hint, 1)
         self.range_row.hide()
         bottom.addWidget(self.range_row)
-        navigation = QHBoxLayout()
-        navigation.setSpacing(6)
-        self.first = tool_button("|‹", "首帧（预览中按 Home）")
-        self.previous = tool_button("‹", "上一帧（←）")
+        self._navigation = QHBoxLayout()
+        self._navigation.setSpacing(4)
+        self.first = tool_button("首帧", "首帧（预览中按 Home）")
+        self.previous = tool_button("上一帧", "上一帧（←）")
         self.play = tool_button("播放", "播放 / 暂停（预览中按 Space）；读取较慢时按实际速度逐帧播放", True)
-        self.next = tool_button("›", "下一帧（→）")
-        self.last = tool_button("›|", "末帧（预览中按 End）")
-        self.previous.setMinimumWidth(28)
-        self.next.setMinimumWidth(28)
+        self.next = tool_button("下一帧", "下一帧（→）")
+        self.last = tool_button("末帧", "末帧（预览中按 End）")
         self.position = QSpinBox()
         self.position.setRange(1, 1)
         self.position.setMinimumWidth(64)
         self.position.setMaximumWidth(90)
+        self.position.setAlignment(Qt.AlignCenter)
+        self.position.setAccessibleName("当前帧")
         self.position.setKeyboardTracking(False)
         self.position.setToolTip("当前选中范围内的帧序号，从 1 开始")
         self.total = QLabel("/ 0")
@@ -238,6 +240,8 @@ class RecordingChromeMixin:
         self.rate.setValue(10)
         self.rate.setDecimals(1)
         self.rate.setSuffix(" 帧/秒")
+        self.rate.setAlignment(Qt.AlignCenter)
+        self.rate.setAccessibleName("播放速度")
         self.rate.setMaximumWidth(110)
         self.time_label = ElidedLabel()
         self.time_label.setObjectName("dim")
@@ -254,12 +258,17 @@ class RecordingChromeMixin:
         self.export_button.setPopupMode(QToolButton.MenuButtonPopup)
         for widget in (self.first, self.previous, self.play, self.next, self.last,
                        self.position, self.total, self.rate):
-            navigation.addWidget(widget)
-        navigation.addStretch(1)
-        navigation.addWidget(self.jump_button)
-        navigation.addWidget(self.range_button)
-        navigation.addWidget(self.export_button)
-        bottom.addLayout(navigation)
+            self._navigation.addWidget(widget)
+        self._navigation.addStretch(1)
+        self._transport_actions = QWidget()
+        actions = QHBoxLayout(self._transport_actions)
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(4)
+        actions.addWidget(self.jump_button)
+        actions.addWidget(self.range_button)
+        actions.addWidget(self.export_button)
+        self._navigation.addWidget(self._transport_actions)
+        bottom.addLayout(self._navigation)
         self.status = ElidedLabel()
         self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.status.setObjectName("dim")
@@ -267,13 +276,30 @@ class RecordingChromeMixin:
         status_policy.setRetainSizeWhenHidden(True)
         self.status.setSizePolicy(status_policy)
         self.status.hide()
-        information = QHBoxLayout()
-        information.setSpacing(16)
-        information.addWidget(self.time_label, 1)
-        information.addWidget(self.status, 2)
-        bottom.addLayout(information)
+        self._information = QHBoxLayout()
+        self._information.setSpacing(8)
+        self._information.addWidget(self.time_label, 1)
+        self._information.addWidget(self.status, 2)
+        bottom.addLayout(self._information)
         layout.addWidget(self.transport)
         self._style_chrome(theme)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_transport()
+
+    def _fit_transport(self):
+        actions = self._transport_actions
+        navigation, information = self._navigation, self._information
+        wrapped = information.indexOf(actions) >= 0
+        needed = navigation.minimumSize().width()
+        if wrapped:
+            needed += actions.minimumSizeHint().width() + navigation.spacing()
+        narrow = self.transport.layout().contentsRect().width() < needed
+        if narrow != wrapped:
+            source, target = (navigation, information) if narrow else (information, navigation)
+            source.removeWidget(actions)
+            target.addWidget(actions)
 
     def _update_range_row(self):
         active = not self.range_button.isHidden() and self.range_button.isChecked()
@@ -338,11 +364,15 @@ class RecordingChromeMixin:
 
     def _style_chrome(self, theme):
         colors = get_theme(theme)
+        for button, icon in ((self.first, "skip-back"), (self.previous, "chevron-left"),
+                             (self.next, "chevron-right"), (self.last, "skip-forward")):
+            button.setIcon(make_icon(icon, colors["text"]))
         self.setStyleSheet(f"""
             QWidget#recordingBrowser {{ background: {colors['bg']}; }}
             QFrame#recordingToolbar, QFrame#recordingTransport {{
                 background: {colors['panel']}; border: 1px solid {colors['border']}; border-radius: 9px;
             }}
+            QFrame#recordingTransport QToolButton {{ padding: 5px 6px; }}
             QTabWidget#recordingSettings::pane {{
                 background: {colors['panel']}; border: 1px solid {colors['border']}; border-radius: 7px;
             }}

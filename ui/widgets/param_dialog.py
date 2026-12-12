@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
+
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QLabel,
     QSpinBox, QVBoxLayout,
@@ -37,8 +40,12 @@ class ParamDialog(QDialog):
             kind = field.get("kind", "float")
             if kind == "choice":
                 widget = QComboBox()
+                widget.setMinimumContentsLength(18)
+                widget.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+                widget.currentTextChanged.connect(widget.setToolTip)
                 for label, data in field.get("options", []):
                     widget.addItem(str(label), data)
+                    widget.setItemData(widget.count() - 1, str(label), Qt.ToolTipRole)
                 index = widget.findData(field.get("default"))
                 if index >= 0:
                     widget.setCurrentIndex(index)
@@ -48,8 +55,13 @@ class ParamDialog(QDialog):
                 widget.setValue(int(field.get("default", 0)))
             else:
                 widget = QDoubleSpinBox()
-                widget.setDecimals(int(field.get("decimals", 3)))
-                widget.setRange(float(field.get("min", -1e9)), float(field.get("max", 1e9)))
+                minimum = float(field.get("min", -1e9))
+                maximum = float(field.get("max", 1e9))
+                decimals = int(field.get("decimals", 3))
+                for bound in (minimum, maximum):
+                    decimals = max(decimals, -Decimal(str(bound)).as_tuple().exponent)
+                widget.setDecimals(decimals)
+                widget.setRange(minimum, maximum)
                 widget.setValue(float(field.get("default", 0.0)))
             self._widgets[field["key"]] = widget
             widget.setAccessibleName(field["label"])

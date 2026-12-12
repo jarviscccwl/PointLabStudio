@@ -128,7 +128,7 @@ def build_deb(payload, architecture, work, dist):
         (control / "control").write_text(
             f"Package: pointlabstudio\nVersion: {__version__}\n"
             f"Architecture: {deb_arch}\nSection: graphics\nPriority: optional\n"
-            "Maintainer: PointLabStudio <jarviscccwl@users.noreply.github.com>\n"
+            "Maintainer: wenlin <jarviscccwl@users.noreply.github.com>\n"
             "Homepage: https://github.com/jarviscccwl/PointLabStudio\n"
             f"Installed-Size: {(size + 1023) // 1024}\nDepends: {LINUX_DEPENDS}\n"
             "Recommends: fonts-noto-cjk, mesa-vulkan-drivers\n"
@@ -177,6 +177,7 @@ def main(argv=None):
         artifact = dist / f"PointLabStudio-v{__version__}-macOS-arm64.dmg"
         with tempfile.TemporaryDirectory(dir=work) as image:
             shutil.move(str(work / "payload" / "PointLabStudio.app"), image)
+            (Path(image) / "Applications").symlink_to("/Applications")
             subprocess.run(["hdiutil", "create", "-ov", "-format", "UDZO", "-volname", "PointLabStudio",
                             "-srcfolder", image, str(artifact)], check=True)
     elif args.format == "deb":

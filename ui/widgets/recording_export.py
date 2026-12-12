@@ -54,34 +54,34 @@ class ExportDialog(QDialog):
         self.setWindowTitle('导出画面与点云')
         self.setMinimumWidth(460)
         layout = QVBoxLayout(self)
-        title = QLabel('选择范围，保存当前融合效果')
-        title.setStyleSheet('font-size: 16px; font-weight: 600;')
-        layout.addWidget(title)
         form = QFormLayout()
-        form.setVerticalSpacing(14)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        form.setVerticalSpacing(10)
         layout.addLayout(form)
         self.scope = QComboBox()
         self.scope.addItem('时间轴选区', 'selection')
         self.scope.addItem('当前帧', 'current')
         self.scope.addItem('全部帧', 'all')
+        self.scope.addItem('自定义区间', 'custom')
         form.addRow('导出范围', self.scope)
         count = len(browser.entry(browser.primary.currentData()).frames)
         self.first, self.last = QSpinBox(), QSpinBox()
-        for spin in (self.first, self.last):
+        for spin, name in ((self.first, '起始帧'), (self.last, '结束帧')):
             spin.setRange(1, count)
             spin.setKeyboardTracking(False)
+            spin.setAccessibleName(name)
         first, last = browser.slider.selection()
         self.first.setValue(first + 1)
         self.last.setValue(last + 1)
         span = QWidget()
         row = QHBoxLayout(span)
         row.setContentsMargins(0, 0, 0, 0)
-        row.addWidget(self.first)
+        row.addWidget(self.first, 1)
         row.addWidget(QLabel('至'))
-        row.addWidget(self.last)
+        row.addWidget(self.last, 1)
         self.count_label = QLabel()
         row.addWidget(self.count_label)
-        form.addRow('起止帧（含首尾）', span)
+        form.addRow('起止帧', span)
         self.format = QComboBox()
         for text, value in [('MP4 动画', 'mp4'), ('GIF 动画', 'gif'), ('PNG 逐帧画面', 'png'),
                             ('PLY 点云', 'ply'), ('PCD 点云', 'pcd'), ('PNG 画面 ＋ PLY 点云', 'png_ply')]:
@@ -98,45 +98,49 @@ class ExportDialog(QDialog):
         self.fps.setSuffix(' 帧/秒')
         self.fps.setValue(browser.rate.value())
         form.addRow('动画速度', self.fps)
-        self.size = QComboBox()
-        self.size.addItem('1280 × 720', (1280, 720))
-        self.size.addItem('1920 × 1080', (1920, 1080))
-        self.size.addItem('960 × 540', (960, 540))
-        form.addRow('画面尺寸', self.size)
+        self.size_choice = QComboBox()
+        self.size_choice.addItem('1280 × 720', (1280, 720))
+        self.size_choice.addItem('1920 × 1080', (1920, 1080))
+        self.size_choice.addItem('960 × 540', (960, 540))
+        form.addRow('画面尺寸', self.size_choice)
         self.hint = QLabel()
+        self.hint.setObjectName('dim')
         self.hint.setWordWrap(True)
         layout.addWidget(self.hint)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setObjectName('primary')
         buttons.button(QDialogButtonBox.Save).setText('命名并保存…')
         buttons.button(QDialogButtonBox.Cancel).setText('取消')
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-        self.first.valueChanged.connect(lambda value: self.last.setMinimum(value))
-        self.last.valueChanged.connect(lambda value: self.first.setMaximum(value))
-        self.first.valueChanged.connect(self._update)
-        self.last.valueChanged.connect(self._update)
         self.format.currentIndexChanged.connect(self._update)
         self.layout_choice.currentIndexChanged.connect(self._update)
+
         def scope_changed():
             key = self.scope.currentData()
+            if key == 'custom':
+                return
             a, b = ((browser.position.value(),) * 2 if key == 'current' else
                     (1, count) if key == 'all' else (first + 1, last + 1))
-            self.first.setMaximum(count)
-            self.last.setMinimum(1)
-            self.last.setValue(b)
-            self.first.setValue(a)
+            with QSignalBlocker(self.first), QSignalBlocker(self.last):
+                self.first.setValue(a)
+                self.last.setValue(b)
             self._update()
+
+        def edited_scope(value, other):
+            self.scope.setCurrentIndex(self.scope.findData('custom'))
+            if self.first.value() > self.last.value():
+                with QSignalBlocker(other):
+                    other.setValue(value)
+            self._update()
+
         self.scope.currentIndexChanged.connect(scope_changed)
-        def edited_scope():
-            blocker = QSignalBlocker(self.scope)
-            self.scope.setCurrentIndex(0)
-            blocker.unblock()
-        self.first.editingFinished.connect(edited_scope)
-        self.last.editingFinished.connect(edited_scope)
+        self.first.valueChanged.connect(lambda value: edited_scope(value, self.last))
+        self.last.valueChanged.connect(lambda value: edited_scope(value, self.first))
         if not browser.slider.selectionEnabled():
             self.scope.setCurrentIndex(1)
         kinds = {entry.stream.kind for entry in
@@ -159,7 +163,7 @@ class ExportDialog(QDialog):
         visual = fmt not in ('ply', 'pcd')
         animation = fmt in ('mp4', 'gif')
         self.layout_choice.setEnabled(visual)
-        self.size.setEnabled(visual and (animation or layout == 'paired'))
+        self.size_choice.setEnabled(visual and (animation or layout == 'paired'))
         self.fps.setEnabled(animation)
         self.fps.setMaximum(100 if fmt == 'gif' else 120)
         self.hint.setText(
@@ -178,7 +182,7 @@ class ExportDialog(QDialog):
     def options(self):
         return ExportOptions(self.first.value() - 1, self.last.value() - 1,
                              self.format.currentData(), self.layout_choice.currentData(),
-                             self.fps.value(), self.size.currentData())
+                             self.fps.value(), self.size_choice.currentData())
 
 
 class _ExportWriter(QThread):
@@ -434,11 +438,12 @@ class RecordingExportController(QObject):
             for side, view in enumerate((browser.left, browser.right)):
                 if not isinstance(view.frame, FrameData):
                     continue
-                if view.frame.kind == 'pointcloud':
+                if view.frame.kind == 'pointcloud' and cloud is None:
                     cloud = browser.export_cloud_entity(side)
                     if visual and self.options.layout != 'image':
                         cloud_rgb = view.cloud_view.snapshot_rgb()
-                elif view.frame.kind == 'image' and visual and self.options.layout != 'cloud':
+                elif (view.frame.kind == 'image' and image_rgb is None
+                      and visual and self.options.layout != 'cloud'):
                     image_rgb = view.image.snapshot_rgb()
             worker.queue.put_nowait((cloud_rgb, image_rgb, cloud, self._next + 1))
             self._next += 1

@@ -66,10 +66,13 @@ class StartupScreen(QSplashScreen):
     def _paint_frame(self):
         phase = self._clock.elapsed() / 1000
         ratio = self.devicePixelRatioF()
-        canvas = QPixmap(round(780 * ratio), round(440 * ratio))
+        available = self.screen().availableSize()
+        scale = min(1, available.width() / 780, available.height() / 440)
+        canvas = QPixmap(round(780 * ratio * scale), round(440 * ratio * scale))
         canvas.setDevicePixelRatio(ratio)
         canvas.fill(QColor("#030d1b"))
         painter = QPainter(canvas)
+        painter.scale(scale, scale)
         painter.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing
                                | QPainter.SmoothPixmapTransform)
         if not self._art.isNull():

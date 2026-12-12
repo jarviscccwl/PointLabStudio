@@ -11,7 +11,7 @@ from core import __version__
 if sys.platform not in ("darwin", "linux"):
     raise RuntimeError("Build this spec on macOS or Linux, not Windows.")
 
-datas = [(str(root / "resources"), "resources")]
+datas = [(str(root / "resources" / pattern), "resources") for pattern in ("*.svg", "*.png")]
 for package in ("pygfx.data_files", "pygfx.renderers.wgpu.wgsl", "wgpu", "dash", "plotly"):
     datas += collect_data_files(package)
 for package in ("open3d", "numpy", "scipy", "pygfx", "wgpu", "rendercanvas", "laspy", "pye57", "dash", "plotly"):
@@ -45,6 +45,20 @@ exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="PointLabStudio",
           target_arch="arm64" if sys.platform == "darwin" else None)
 collection = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="PointLabStudio")
 if sys.platform == "darwin":
-    app = BUNDLE(collection, name="PointLabStudio.app", version=__version__,
+    from PyInstaller.config import CONF
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage, QPainter
+    from PySide6.QtSvg import QSvgRenderer
+
+    icon = Path(CONF["workpath"]) / "app.png"
+    image = QImage(1024, 1024, QImage.Format_ARGB32)
+    image.fill(Qt.transparent)
+    with QPainter(image) as painter:
+        QSvgRenderer(str(root / "resources" / "app.svg")).render(painter)
+    image.save(str(icon))
+    app = BUNDLE(collection, name="PointLabStudio.app", version=__version__, icon=str(icon),
                  bundle_identifier="com.pointlabstudio.desktop",
-                 info_plist={"NSHighResolutionCapable": True})
+                 info_plist={"NSHighResolutionCapable": True,
+                             "CFBundleDisplayName": "PointLab Studio",
+                             "NSHumanReadableCopyright": "© wenlin",
+                             "LSMinimumSystemVersion": "14.0"})
