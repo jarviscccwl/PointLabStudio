@@ -363,7 +363,19 @@ dpkg-deb -x ./PointLabStudio-v3.1.2-Ubuntu-amd64.deb "$target"
 
 ## 从源码运行
 
-使用 Python 3.12，在项目根目录配置虚拟环境。Windows 参见[首页的 PowerShell 命令](../README.md#从源码运行)。在 macOS 或 Ubuntu 上运行以下命令。
+使用 Python 3.12，在项目根目录配置虚拟环境。
+
+**Windows（PowerShell）**
+
+```powershell
+py -3.12 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\start.bat
+```
+
+配置完成后，可直接双击 `start.bat` 启动。
+
+**macOS 或 Ubuntu**
 
 ```bash
 python3.12 -m venv .venv
