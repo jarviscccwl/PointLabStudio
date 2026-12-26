@@ -47,7 +47,9 @@ if __name__ == "__main__":
         app = QGuiApplication([])
         render_installer(work)
         (work / "Version.cs").write_text(
-            f'[assembly: System.Reflection.AssemblyVersion("{sys.argv[3]}.0")]\n', encoding="utf-8")
+            f'[assembly: System.Reflection.AssemblyVersion("{sys.argv[3]}.0")]\n'
+            f'[assembly: System.Reflection.AssemblyInformationalVersion("{sys.argv[3]}")]\n',
+            encoding="utf-8")
         (work / "Files.txt").write_text(
             "".join(f"{p.relative_to(payload)}\n" for p in files), encoding="utf-8")
     else:

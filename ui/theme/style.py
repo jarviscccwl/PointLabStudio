@@ -191,7 +191,7 @@ QTableCornerButton::section { background: ${panel}; border: none; }
 
 /* ---------- 标签与分组 ---------- */
 QLabel { background: transparent; color: ${text}; }
-QLabel#hint, QLabel#dim { color: ${text2}; font-size: 11px; }
+QLabel#hint, QLabel#dim { color: ${text2}; font-size: 12px; }
 QLabel#warning { color: ${danger}; }
 QLabel#title { font-size: 15px; font-weight: 600; letter-spacing: -0.3px; }
 QLabel#bigTitle { font-size: 22px; font-weight: 600; color: ${text}; letter-spacing: -0.3px; }
@@ -259,7 +259,7 @@ QMenu {
     padding: 5px;
 }
 QMenu::item {
-    padding: 5px 24px 5px 12px;
+    padding: 7px 28px 7px 14px;
     border-radius: ${control}px;
     color: ${text};
 }
@@ -347,6 +347,48 @@ QToolTip {
     font-size: 12px;
 }
 
+QWidget#viewStrip {
+    background: ${pill_bg};
+    border: 1px solid ${pill_border};
+    border-radius: 12px;
+}
+QToolButton#viewFace { padding: 0; color: ${text2}; border-radius: 8px; }
+QToolButton#viewFace:hover { background: ${pill_hover}; color: ${text}; }
+QToolButton#viewFace:checked { background: ${selection}; color: ${link}; }
+QWidget#analysisForm, QScrollArea { background: ${bg}; }
+QLabel#analysisResult { color: ${link}; font-size: 13px; }
+QLabel#heroTitle { font-size: 32px; color: #F4FAFF; font-weight: 600; letter-spacing: -0.7px; }
+QLabel#heroHint { color: #D1E3F5; font-size: 14px; }
+QPushButton#heroProject {
+    color: #F5FAFF; border: 1px solid #4C6D91; background: rgba(40, 70, 105, .66);
+}
+QPushButton#heroProject:hover { background: #315D89; }
+QToolButton#toolSearchButton {
+    background: ${panel2}; color: ${text2}; padding: 5px 10px;
+    border: 1px solid ${border}; border-radius: 10px; margin-right: 5px;
+}
+QToolButton#toolSearchButton:hover { color: ${text}; border-color: ${link}; }
+QLineEdit#toolSearch { border-radius: 11px; padding: 5px 10px; font-size: 15px; }
+QTreeWidget#toolItems { background: ${panel}; border: none; border-radius: 12px; padding: 6px; }
+QTreeWidget#toolItems::item { border: 0; border-radius: 8px; padding: 2px 9px; }
+QTreeWidget#toolItems::item:selected { background: ${selection}; color: ${text}; }
+QTreeWidget#toolItems::item:hover { background: ${panel2}; }
+QPushButton#guideLink { color: ${link}; background: transparent; border: none; }
+QPushButton#guideLink:hover { background: ${panel2}; }
+QPushButton#recent { text-align: left; padding: 5px 8px; background: transparent; border: none; }
+QPushButton#recent:hover { background: ${panel2}; color: ${link}; }
+QPushButton#guideStep {
+    text-align: left; padding: 7px 12px; background: transparent;
+    border: 1px solid transparent; color: ${text2};
+}
+QPushButton#guideStep:hover { background: ${panel2}; color: ${text}; }
+QPushButton#guideStep:checked { background: ${selection}; color: ${text}; }
+QPushButton#guideStep:focus { border-color: ${accent}; }
+QListWidget#guideMenu { border: none; background: ${panel}; padding: 6px; border-radius: 12px; }
+QListWidget#guideMenu::item { padding: 2px 6px; height: 22px; border-radius: 7px; }
+QListWidget#guideMenu::item:hover { background: ${panel2}; }
+QListWidget#guideMenu::item:selected { background: ${selection}; color: ${text}; }
+
 /* ---------- Studio 应用壳 ---------- */
 QWidget#appHeader { background: ${panel}; border: none; border-bottom: 1px solid ${border}; }
 QLabel#appLogo { color: ${accent}; font-size: 17px; }
@@ -356,7 +398,7 @@ QToolButton#headerBtn {
     background: transparent;
     border: none;
     border-radius: 9px;
-    padding: 5px 9px;
+    padding: 5px 7px;
     color: ${text};
     font-size: 12px;
 }
@@ -402,7 +444,6 @@ QTreeWidget#sceneList QHeaderView::section {
     border: none; border-bottom: 1px solid ${border}; font-size: 11px;
 }
 QLabel#sectionTitle { font-size: 12px; font-weight: 600; color: ${text2}; letter-spacing: 0.2px; }
-QLabel#dim { color: ${text2}; font-size: 11px; }
 QListWidget#sceneList { background: transparent; border: none; padding: 0; }
 QWidget#sceneCard { background: ${panel2}; border-radius: 12px; }
 QWidget#sceneCard:hover { background: ${panel3}; }
@@ -437,7 +478,8 @@ QCheckBox#sceneCheck::indicator:checked {
 
 /* ---------- 检查器 / 数据概览 ---------- */
 QWidget#inspector { background: ${panel}; }
-QScrollArea#overviewScroll { background: transparent; border: none; }
+QScrollArea#overviewScroll, QScrollArea#sceneLanding { background: transparent; border: none; }
+QScrollArea#sceneLanding > QWidget, QScrollArea#sceneLanding > QWidget > QWidget { background: ${panel}; }
 QScrollArea#overviewScroll > QWidget > QWidget { background: ${panel}; }
 QWidget#sectionCard { background: ${panel2}; border-radius: 10px; }
 QWidget#overviewCard { background: ${panel2}; border: 1px solid ${border}; border-radius: 12px; }
@@ -501,7 +543,7 @@ QLabel#overlayPill {
 
 /* ---------- 底部状态栏与日志抽屉 ---------- */
 QWidget#bottomBar { background: ${panel}; border-top: 1px solid ${border}; }
-QLabel#metric { color: ${text2}; font-size: 11px; }
+QLabel#metric { color: ${text2}; font-size: 12px; }
 QPlainTextEdit#logDrawer {
     border-left: 1px solid ${border};
     border-right: 1px solid ${border};

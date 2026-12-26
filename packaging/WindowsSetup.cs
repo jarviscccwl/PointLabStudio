@@ -30,31 +30,38 @@ internal static class WindowsSetup
     static int Main(string[] args)
     {
         bool silent = args.Contains("/quiet");
+        bool portable = args.Contains("/portable");
         try
         {
             if (silent && args.Contains("/check"))
             {
-                CheckRegistrationAccess();
+                if (portable) VerifyPayload();
+                else if (!CanRegister()) return 3;
                 return 0;
             }
             bool removing = !Self.GetManifestResourceNames().Contains("Payload.zip");
             string folder = Path.GetDirectoryName(Self.Location);
+            bool portableOnly = false;
             if (!removing)
             {
-                folder = args.FirstOrDefault(a => a.StartsWith("/dir=", StringComparison.OrdinalIgnoreCase));
-                folder = folder != null ? folder.Substring(5) : DefaultFolder();
                 removing = args.Contains("/uninstall");
+                portableOnly = !removing && !silent && !CanRegister();
+                portable = portable || portableOnly;
+                folder = args.FirstOrDefault(a => a.StartsWith("/dir=", StringComparison.OrdinalIgnoreCase));
+                folder = folder != null ? folder.Substring(5) : DefaultFolder(portable);
             }
+            if (portable && removing) throw new IOException("仅解压模式不能卸载程序。");
             Func<string, bool, IProgress<int>, string> run = removing
                 ? (Func<string, bool, IProgress<int>, string>)Remove : Install;
             if (!silent)
             {
-                var window = new InstallerWindow(folder, removing, Version) { Run = run };
-                if (!removing) window.RemoveExisting = Remove;
+                var window = new InstallerWindow(folder, removing, Version, portable, portableOnly) {
+                    Run = run, ExtractOnly = Extract, RemoveExisting = Remove
+                };
                 new Application().Run(window);
                 return 0;
             }
-            string note = run(folder, args.Contains("/desktop"), null);
+            string note = portable ? Extract(folder, false, null) : run(folder, args.Contains("/desktop"), null);
             if (note.Length > 0) { Console.Error.WriteLine(note); return 2; }
             return 0;
         }
@@ -66,11 +73,39 @@ internal static class WindowsSetup
         }
     }
 
-    static string DefaultFolder()
+    static void VerifyPayload()
     {
+        using (var zip = new ZipArchive(Self.GetManifestResourceStream("Payload.zip"), ZipArchiveMode.Read))
+        using (var list = new StreamReader(Self.GetManifestResourceStream("Files.txt")))
+        {
+            var names = new HashSet<string>(list.ReadToEnd().Split(
+                new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries), Paths);
+            names.Add(Uninstaller);
+            if (!names.Contains(Exe) || names.Count != zip.Entries.Count)
+                throw new InvalidDataException("安装文件清单不完整。");
+            foreach (var file in zip.Entries)
+            {
+                if (!names.Remove(file.FullName.Replace('/', '\\')))
+                    throw new InvalidDataException("安装文件与清单不符。");
+                using (var input = file.Open()) input.CopyTo(Stream.Null);
+            }
+        }
+    }
+
+    static string DefaultFolder(bool portable)
+    {
+        if (portable)
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                "Programs", Product + " " + Version);
         string installed = Registry.GetValue(@"HKEY_CURRENT_USER\" + Key, "InstallLocation", null) as string;
         if (installed != null && IsInstalled(installed)) return installed;
         return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", Product);
+    }
+
+    static bool CanRegister()
+    {
+        try { CheckRegistrationAccess(); return true; }
+        catch (IOException) { return false; }
     }
 
     static void CheckRegistrationAccess()
@@ -87,7 +122,7 @@ internal static class WindowsSetup
 
     static IOException RegistrationDenied(Exception ex)
     {
-        return new IOException("当前进程无权登记卸载项。请使用发布目录中的安装包，或联系设备管理员。", ex);
+        return new IOException("无法登记卸载项，请选择“仅解压”将程序保存到空目录。", ex);
     }
 
     internal static bool IsInstalled(string folder)
@@ -99,11 +134,21 @@ internal static class WindowsSetup
     static string Install(string folder, bool desktop, IProgress<int> progress)
     {
         CheckRegistrationAccess();
+        return WriteFiles(folder, desktop, false, progress);
+    }
+
+    static string Extract(string folder, bool unused, IProgress<int> progress)
+    {
+        return WriteFiles(folder, false, true, progress);
+    }
+
+    static string WriteFiles(string folder, bool desktop, bool portable, IProgress<int> progress)
+    {
         if (!Path.IsPathRooted(folder) || Path.GetPathRoot(folder).Length == folder.Length)
             throw new IOException("请选择完整的安装文件夹路径。");
         folder = Path.GetFullPath(folder).TrimEnd('\\');
         if (Directory.Exists(folder) && Directory.EnumerateFileSystemEntries(folder).Any())
-            throw new IOException("请选择空文件夹。重新安装前请先卸载原版本。");
+            throw new IOException("请选择其他空文件夹，已有内容会保留。");
         try { Directory.CreateDirectory(folder); }
         catch (UnauthorizedAccessException)
         {
@@ -119,6 +164,7 @@ internal static class WindowsSetup
                 int last = -1;
                 foreach (var file in zip.Entries)
                 {
+                    if (portable && Paths.Equals(file.FullName, Uninstaller)) continue;
                     string dest = Inside(folder, file.FullName);
                     Directory.CreateDirectory(Path.GetDirectoryName(dest));
                     using (var output = new FileStream(dest, FileMode.CreateNew, FileAccess.Write))
@@ -139,6 +185,11 @@ internal static class WindowsSetup
         {
             DeleteFiles(folder, written, null);
             throw;
+        }
+        if (portable)
+        {
+            if (progress != null) progress.Report(100);
+            return "";
         }
         var notes = new List<string>();
         Integrate(notes, "登记卸载项", delegate {

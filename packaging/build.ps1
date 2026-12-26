@@ -2,20 +2,22 @@ param(
     [string]$CertificatePath,
     [string]$PayloadPath,
     [string]$WorkPath,
-    [string]$DistPath
+    [string]$DistPath,
+    [switch]$Unsigned
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $work = if ($WorkPath) { $WorkPath } else { Join-Path $root 'build' }
 $dist = if ($DistPath) { $DistPath } else { Join-Path $root 'dist' }
-$releases = Join-Path $root 'PointLabStudio-Releases'
 if (-not [IO.Path]::IsPathRooted($work)) { $work = Join-Path $root $work }
 if (-not [IO.Path]::IsPathRooted($dist)) { $dist = Join-Path $root $dist }
 $work = [IO.Path]::GetFullPath($work)
 $dist = [IO.Path]::GetFullPath($dist)
+$staging = Join-Path $work 'installer'
 $python = Join-Path $root '.venv\Scripts\python.exe'
-if (-not $CertificatePath) {
+if ($Unsigned) { $CertificatePath = $null }
+elseif (-not $CertificatePath) {
     $localCertificate = Join-Path $root 'PointLabStudio-Signing\wenlin.cer'
     if (Test-Path -LiteralPath $localCertificate) { $CertificatePath = $localCertificate }
 }
@@ -36,7 +38,7 @@ try {
     $payload = (Resolve-Path -LiteralPath $PayloadPath).Path
     $version = (Get-Item -LiteralPath (Join-Path $payload 'PointLabStudio.exe')).VersionInfo.FileVersion
     if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid application version.' }
-    New-Item -ItemType Directory -Path $dist,$releases -Force | Out-Null
+    New-Item -ItemType Directory -Path $dist,$staging -Force | Out-Null
     $icon = Join-Path $work 'pyinstaller\PointLabStudio\app.ico'
     $framework = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319'
     $compiler = Join-Path $framework 'csc.exe'
@@ -59,7 +61,7 @@ try {
     & $python -B $prepare $payload $work
     if ($LASTEXITCODE) { throw 'Application archive failed.' }
     $name = "PointLabStudio-v$version-Windows-x64-Setup.exe"
-    $setup = Join-Path $releases $name
+    $setup = Join-Path $staging $name
     & $compiler "/out:$setup" "/resource:$work\Payload.zip,Payload.zip" @options
     if ($LASTEXITCODE) { throw 'Installer compilation failed.' }
     if ($CertificatePath) { & $sign -Path $setup -CertificatePath $CertificatePath }
@@ -67,7 +69,11 @@ try {
     if ($setup -ne $output) { Move-Item -LiteralPath $setup -Destination $output -Force }
     $installer = Get-Item -LiteralPath $output
     & $installer.FullName /quiet /check | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "Installer cannot register applications from $dist. Check the release directory." }
+    if ($LASTEXITCODE -eq 3) {
+        Write-Warning 'Windows did not grant uninstall registration here. The installer offers extraction without registration.'
+    } elseif ($LASTEXITCODE -ne 0) { throw 'Installer registration check failed.' }
+    & $installer.FullName /quiet /check /portable | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Installer payload verification failed.' }
     $packages = $name, "PointLabStudio-v$version-macOS-arm64.dmg", "PointLabStudio-v$version-Ubuntu-amd64.deb"
     $checksums = foreach ($package in $packages) {
         $file = Join-Path $dist $package
@@ -76,7 +82,8 @@ try {
             "$hash  $package"
         }
     }
-    $checksums | Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Encoding Ascii
+    # Linux sha256sum treats a CR in the manifest as part of the file name.
+    [IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), ($checksums -join "`n") + "`n", [Text.Encoding]::ASCII)
     Write-Output "Built: $($installer.FullName)"
 } finally {
     $env:TEMP, $env:TMP, $env:PYINSTALLER_CONFIG_DIR, $env:PYGFX_DATA_DIR = $oldTemp, $oldTmp, $oldConfig, $oldGpu

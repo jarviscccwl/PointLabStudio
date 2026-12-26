@@ -67,6 +67,18 @@ class StartupTests(unittest.TestCase):
             splash.close()
         self.assertFalse(splash.isVisible())
 
+    def test_splash_matches_theme_before_window_is_shown(self):
+        for theme in ("dark", "light"):
+            with self.subTest(theme=theme):
+                splash = StartupScreen(theme, auto_show=False)
+                try:
+                    image = splash.pixmap().toImage()
+                    color = image.pixelColor(image.width() // 4, image.height() // 5)
+                    self.assertEqual(color.lightness() > 128, theme == "light")
+                    self.assertFalse(splash.isVisible())
+                finally:
+                    splash.close()
+
     def test_splash_animates_during_an_unchanged_loading_stage(self):
         splash = StartupScreen()
         try:

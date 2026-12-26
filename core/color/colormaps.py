@@ -1,8 +1,4 @@
-"""色彩映射表系统（迁移并升级 vis_point_cloud.py 的 scalar_to_rgb）。
-
-设计：任意色彩映射 = 一组 (位置, 颜色) 断点 + 分段线性插值；
-标量归一化沿用原脚本的 2–98 百分位鲁棒归一。
-"""
+"""分段线性色彩映射和标量归一化。"""
 
 from __future__ import annotations
 
@@ -121,17 +117,19 @@ def list_colormaps() -> list:
     return list(COLORMAPS.keys())
 
 
-def robust_norm(values: np.ndarray, lo_p: float = 2.0, hi_p: float = 98.0, eps: float = 1e-12):
-    """2–98 百分位鲁棒归一化到 [0,1]（迁移自原脚本）。"""
+def robust_norm(values: np.ndarray, lo_p: float = 2.0, hi_p: float = 98.0,
+                eps: float = 1e-12, *, sample=None):
+    """用全量分位数决定色阶，切换显示精度时保持同一点的颜色。"""
     values = np.asarray(values, dtype=np.float32)
     mask = np.isfinite(values)
-    if not np.any(mask):
-        return np.zeros_like(values, dtype=np.float32)
-
-    lo, hi = np.percentile(values[mask], [lo_p, hi_p])
+    finite = values[mask]
+    if sample is not None:
+        values, mask = values[sample], mask[sample]
+    if not len(finite):
+        return np.zeros_like(values)
+    lo, hi = np.percentile(finite, [lo_p, hi_p], overwrite_input=True)
     if abs(hi - lo) < eps:
-        return np.zeros_like(values, dtype=np.float32)
-
+        return np.zeros_like(values)
     normalized = np.clip((values - lo) / (hi - lo), 0.0, 1.0)
     return np.where(mask, normalized, 0.0).astype(np.float32)
 
@@ -154,21 +152,23 @@ def sample_colormap(name: str, t: np.ndarray) -> np.ndarray:
 
 
 def scalar_to_rgb(values: np.ndarray, colormap: str = "default",
-                  vmin: Optional[float] = None, vmax: Optional[float] = None) -> np.ndarray:
+                  vmin: Optional[float] = None, vmax: Optional[float] = None, *,
+                  sample=None) -> np.ndarray:
     """把 intensity / height / field 等标量转成伪彩色。
 
     vmin/vmax 为 None 时按 2–98 百分位拉伸（robust_norm），否则用固定范围。
     """
-    values = np.asarray(values, dtype=np.float64).reshape(-1)
+    values = np.asarray(values).reshape(-1)
     if vmin is not None and vmax is not None and float(vmax) > float(vmin):
+        values = np.asarray(values if sample is None else values[sample], dtype=np.float64)
         t = np.clip((values - float(vmin)) / (float(vmax) - float(vmin)), 0.0, 1.0)
     else:
-        t = robust_norm(values)
+        t = robust_norm(values, sample=sample)
     return sample_colormap(colormap, t)
 
 
-def array_to_rgb(array: np.ndarray):
-    """支持 Nx1 标量、Nx3 RGB、Nx4 RGBA（迁移自原脚本）。"""
+def array_to_rgb(array: np.ndarray, *, sample=None):
+    """支持 Nx1 标量、Nx3 RGB、Nx4 RGBA。"""
     array = np.asarray(array)
     if array.ndim == 1:
         array = array.reshape(-1, 1)
@@ -177,12 +177,15 @@ def array_to_rgb(array: np.ndarray):
         raise ValueError(f"颜色数组必须是 Nx1/Nx3/Nx4，实际 shape={array.shape}")
 
     if array.shape[1] == 1:
-        return scalar_to_rgb(array[:, 0])
+        return scalar_to_rgb(array[:, 0], sample=sample)
 
     if array.shape[1] >= 3:
-        rgb = array[:, :3].astype(np.float32)
-        rgb = rgb / 255.0 if float(np.nanmax(rgb)) > 1.5 else rgb
-        return np.clip(rgb, 0.0, 1.0)
+        rgb = array[:, :3]
+        byte_range = rgb.size and np.nanmax(rgb) > 1.5
+        rgb = np.array(rgb if sample is None else rgb[sample], dtype=np.float32, copy=True)
+        if byte_range:
+            rgb /= 255.0
+        return np.clip(rgb, 0.0, 1.0, out=rgb)
 
     raise ValueError(f"颜色数组列数不足: shape={array.shape}")
 
@@ -204,51 +207,36 @@ def rgb_has_color(rgb, max_samples: int = 50000, min_chroma: float = 0.10) -> bo
         return False
 
 
-def compute_colors(entity, mode: Optional[str] = None) -> Optional[np.ndarray]:
-    """按颜色模式为实体计算 (N,3) RGB；mode=None 时用实体自身设置。
-
-    规则（沿用原脚本的 auto 语义，并做显示优化）：
-      auto: 有真实颜色（非灰白）用 rgb → intensity 字段 → 高度着色
-      rgb/intensity/height/none: 显式指定
-    """
+def compute_colors(entity, mode: Optional[str] = None, *, sample=None) -> Optional[np.ndarray]:
+    """返回全部点或指定索引的显示颜色，保留全量色阶。"""
     mode = entity.color_mode if mode is None else mode
     if mode == "none":
         return None
 
-    rgb = entity.field("rgb")
-    intensity = entity.field("intensity")
-    labels = entity.field("labels")
-    vmin, vmax = entity.color_range if entity.color_range else (None, None)
+    if mode == "label":
+        labels = entity.field("labels")
+        if labels is not None:
+            return label_to_rgb(labels if sample is None else labels[sample])
 
-    if mode == "label" and labels is not None:
-        return label_to_rgb(labels)
+    if mode in ("auto", "rgb"):
+        rgb = entity.field("rgb")
+        if rgb is not None and (mode == "rgb" or rgb_has_color(rgb)):
+            return array_to_rgb(rgb, sample=sample)
 
+    values = None
     if mode == "field":
-        field = entity.field(entity.color_field)
-        if field is None:
-            # 未指定/字段被删：取第一个非 RGB 的一维标量场
+        values = entity.field(entity.color_field)
+        if values is None:
             for name, candidate in entity.fields.items():
                 if name != "rgb" and candidate is not None and np.ndim(candidate.data) == 1:
-                    field = candidate
+                    values = candidate.data
                     entity.color_field = name
                     break
-        if field is not None:
-            return scalar_to_rgb(field.data, entity.colormap, vmin, vmax)
-
-    if mode in ("auto", "rgb") and rgb is not None:
-        if mode == "rgb" or rgb_has_color(rgb):
-            return array_to_rgb(rgb)
-
-    if mode in ("auto", "intensity") and intensity is not None:
-        return scalar_to_rgb(intensity, entity.colormap, vmin, vmax)
-
-    if mode == "auto" and entity.xyz is not None:
-        return scalar_to_rgb(entity.xyz[:, 2], entity.colormap, vmin, vmax)
-
-    if mode in ("height", "intensity", "field") and entity.xyz is not None:
-        source = entity.xyz[:, 2] if mode != "intensity" else (intensity if intensity is not None else entity.xyz[:, 2])
-        return scalar_to_rgb(source, entity.colormap, vmin, vmax)
-
-    if entity.xyz is not None:
-        return scalar_to_rgb(entity.xyz[:, 2], entity.colormap, vmin, vmax)
-    return None
+    elif mode in ("auto", "intensity"):
+        values = entity.field("intensity")
+    if values is None:
+        if entity.xyz is None:
+            return None
+        values = entity.xyz[:, 2]
+    vmin, vmax = entity.color_range or (None, None)
+    return scalar_to_rgb(values, entity.colormap, vmin, vmax, sample=sample)

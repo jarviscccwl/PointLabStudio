@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 
@@ -519,6 +519,22 @@ class ExplorerIntegrationTests(unittest.TestCase):
         self.assertEqual(json.loads(project.read_text(encoding="utf-8"))["derived"][0]["asset"], asset)
         self.assertEqual(len(list((self.base / "复用资产.assets").glob("*.npz"))), 1)
 
+    def test_project_recent_reopens_workspace_without_listing_individual_frames(self):
+        project = self.base / "继续编辑.pls"
+        other = str(self.base / "其他目录")
+        self.window.settings.add_recent(other)
+        self.window.entities[0].name = "人工命名"
+        self.assertTrue(self.window.save_project(str(project)))
+        self.assertEqual(self.window.settings.recent_files, [str(project), other])
+        self.assertTrue(self.window._reset_project_session())
+        self.window.scene_panel.recent_items[0].click()
+        self.wait_idle()
+        self.assertEqual(self.window._project_path, str(project))
+        self.assertEqual(self.window.entities[0].name, "人工命名")
+        self.assertEqual(len(self.window.entities), 6)
+        self.assertEqual(self.window.settings.recent_files, [str(project), other])
+        self.assertFalse(self.window._has_unsaved_project())
+
     def test_remove_empty_child_folder_and_undo_retains_disk_directory(self):
         self.add_roots()
         empty = self.root / "空文件夹"
@@ -545,23 +561,19 @@ class ExplorerIntegrationTests(unittest.TestCase):
             self.assertFalse(self.window._reveal_source(str(self.base / "missing.xyz")))
         launch.assert_not_called()
 
-    def test_empty_state_open_menu_can_import_a_complete_folder(self):
+    def test_home_opens_complete_folder_in_one_click(self):
         self.assertTrue(self.window._clear_project_scene())
-        button = self.window.scene_panel.empty.findChild(QPushButton)
-        self.assertIsNotNone(button.menu(), "The initial Open button must offer files and folders")
         with patch("ui.main_window.QFileDialog.getExistingDirectory", return_value=str(self.root)):
-            next(a for a in button.menu().actions() if a.text() == "打开文件夹…").trigger()
+            self.window.welcome.open_folder.click()
         self.wait_idle()
         self.assertEqual({e.path for e in self.window.entities}, {str(p) for p in self.files})
         self.assertIn(str(self.root), self.window.scene_panel.roots())
         self.assertIn(str(self.root / "分组A"), self.window.scene_panel.tree_state()["directories"])
 
-    def test_empty_state_open_menu_still_imports_selected_point_cloud_files(self):
+    def test_home_opens_selected_point_cloud_files_in_one_click(self):
         self.assertTrue(self.window._clear_project_scene())
-        button = self.window.scene_panel.empty.findChild(QPushButton)
-        self.assertIsNotNone(button.menu(), "The initial Open button must offer files and folders")
         with patch("ui.main_window.QFileDialog.getOpenFileNames", return_value=([str(self.files[1])], "")):
-            next(a for a in button.menu().actions() if a.text() == "打开文件…").trigger()
+            self.window.welcome.open_file.click()
         self.wait_idle()
         self.assertEqual([e.path for e in self.window.entities], [str(self.files[1])])
 

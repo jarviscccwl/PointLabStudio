@@ -9,7 +9,7 @@ from PySide6.QtCore import QEvent, QItemSelectionModel, QMimeData, QPoint, QRect
 from PySide6.QtGui import QBrush, QColor, QDrag
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QHeaderView, QInputDialog, QLabel, QLineEdit, QMenu,
-    QPushButton, QRubberBand, QStyle, QStyleOptionViewItem, QTreeWidget,
+    QPushButton, QRubberBand, QScrollArea, QStyle, QStyleOptionViewItem, QTreeWidget,
     QTreeWidgetItem, QVBoxLayout, QHBoxLayout, QWidget,
 )
 
@@ -349,6 +349,12 @@ class ScenePanel(QWidget):
     reload_requested = Signal(object)
     open_requested = Signal()
     open_folder_requested = Signal()
+    demo_requested = Signal()
+    project_requested = Signal()
+    camera_requested = Signal()
+    recent_requested = Signal(str)
+    guide_requested = Signal()
+    finder_requested = Signal()
     visibility_selection_requested = Signal(object, str)
     remove_selection_requested = Signal(object)
     rename_requested = Signal(str, str)
@@ -386,7 +392,7 @@ class ScenePanel(QWidget):
         root.setContentsMargins(10, 12, 10, 12)
         root.setSpacing(8)
         head = QHBoxLayout()
-        title = QLabel("场景")
+        title = self.scene_title = QLabel("场景")
         title.setObjectName("sectionTitle")
         self.lbl_count = QLabel("0")
         self.lbl_count.setObjectName("dim")
@@ -416,43 +422,88 @@ class ScenePanel(QWidget):
         self.no_matches.setWordWrap(True)
         self.no_matches.setAlignment(Qt.AlignCenter)
         root.addWidget(self.no_matches, 1)
-        self.empty = QWidget()
-        layout = QVBoxLayout(self.empty)
-        layout.setContentsMargins(12, 0, 12, 0)
-        layout.setSpacing(10)
-        self.empty_icon = QLabel()
-        self.empty_icon.setAlignment(Qt.AlignCenter)
-        hint = QLabel("打开数据")
-        hint.setObjectName("title")
-        hint.setAlignment(Qt.AlignCenter)
-        sub = QLabel("点云、图像或采集包")
-        sub.setObjectName("dim")
-        sub.setAlignment(Qt.AlignCenter)
-        button = QPushButton("打开文件或文件夹…")
-        button.setObjectName("primary")
-        button.setMinimumHeight(34)
-        open_menu = QMenu(button)
-        open_menu.addAction("打开文件…", self.open_requested.emit)
-        open_menu.addAction("打开文件夹…", self.open_folder_requested.emit)
-        button.setMenu(open_menu)
-        layout.addStretch(1)
-        layout.addWidget(self.empty_icon)
-        layout.addWidget(hint)
-        layout.addWidget(sub)
-        layout.addSpacing(4)
-        layout.addWidget(button)
-        layout.addStretch(1)
+        self.empty = QScrollArea()
+        self.empty.setObjectName("sceneLanding")
+        self.empty.setWidgetResizable(True)
+        self.empty.setFrameShape(QScrollArea.NoFrame)
+        self.empty.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        landing = QWidget()
+        self.empty.setWidget(landing)
+        landing.setAutoFillBackground(False)
+        layout = QVBoxLayout(landing)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        self.shortcuts = []
+
+        def action(name, key, icon, signal):
+            shortcut = QPushButton(name)
+            shortcut.setObjectName("recent")
+            shortcut.setCursor(Qt.PointingHandCursor)
+            shortcut.setMinimumHeight(38)
+            shortcut.clicked.connect(lambda _=False: signal.emit())
+            content = QHBoxLayout(shortcut)
+            content.setContentsMargins(0, 0, 10, 0)
+            keys = QLabel(key)
+            keys.setObjectName("dim")
+            keys.setAttribute(Qt.WA_TransparentForMouseEvents)
+            content.addStretch()
+            content.addWidget(keys)
+            self.shortcuts.append((shortcut, icon))
+            layout.addWidget(shortcut)
+
+        action("打开工作区", "Ctrl+P", "layers", self.project_requested)
+        action("相机视频与录包", "", "camera", self.camera_requested)
+        action("体验两期地形", "", "sample", self.demo_requested)
+        self.recent_title = QLabel("最近打开")
+        self.recent_title.setObjectName("sectionTitle")
+        self.recent_title.setContentsMargins(0, 12, 0, 4)
+        layout.addWidget(self.recent_title)
+        self.recent_items = []
+        from ui.widgets.data_view import ElidedLabel
+
+        for _ in range(5):
+            recent = QPushButton()
+            recent.setObjectName("recent")
+            recent.setCursor(Qt.PointingHandCursor)
+            recent.setMinimumHeight(50)
+            content = QVBoxLayout(recent)
+            content.setContentsMargins(10, 4, 8, 4)
+            content.setSpacing(1)
+            recent.filename = ElidedLabel(elide=Qt.ElideMiddle)
+            recent.directory = ElidedLabel(elide=Qt.ElideLeft)
+            recent.directory.setObjectName("dim")
+            for part in (recent.filename, recent.directory):
+                part.setAttribute(Qt.WA_TransparentForMouseEvents)
+                content.addWidget(part)
+            recent.clicked.connect(lambda checked=False, item=recent:
+                                   self.recent_requested.emit(item.toolTip()))
+            layout.addWidget(recent)
+            self.recent_items.append(recent)
+        layout.addStretch()
+        action("查找工具", "Ctrl+K", "search", self.finder_requested)
+        action("功能指南", "F1", "help", self.guide_requested)
+        self.set_recent([])
         root.addWidget(self.empty, 1)
         self.search.textChanged.connect(self._apply_filter)
         self.set_theme("dark")
         self._refresh_chrome()
 
+    def set_recent(self, paths):
+        self.recent_title.setVisible(bool(paths))
+        for index, button in enumerate(self.recent_items):
+            button.setVisible(index < len(paths))
+            if index < len(paths):
+                path = paths[index]
+                button.setToolTip(path)
+                button.setAccessibleName(path)
+                button.filename.setText(os.path.basename(path) or path)
+                button.directory.setText(os.path.dirname(path))
+
     def set_theme(self, theme):
         colors = get_theme(theme)
+        for button, icon in self.shortcuts:
+            button.setIcon(make_icon(icon, colors["text2"], 17))
         self.no_matches.setStyleSheet(f"color: {colors['text2']};")
-        icon = make_icon("folder-plus", colors["accent"], 36)
-        if icon:
-            self.empty_icon.setPixmap(icon.pixmap(QSize(36, 36), self.devicePixelRatioF()))
         self._folder_icon = make_icon("folder", colors["warning"], 16)
         self._cloud_icon = make_icon("cloud", colors["accent"], 16)
         self._recording_icon = make_icon("columns", colors["accent"], 16)
@@ -884,25 +935,42 @@ class ScenePanel(QWidget):
 
     def _update_item(self, entity):
         item = self._items[id(entity)]
-        item.setText(0, entity.name)
-        item.setData(0, SEARCH_ROLE, f"{entity.name}\n{entity.path or ''}".casefold())
-        item.setText(1, self._summary(entity))
-        item.setToolTip(0, f"{entity.path or entity.name}\n{self._summary(entity)}")
-        item.setToolTip(1, self._summary(entity))
+        signature = (entity.name, entity.path, entity.point_count, entity.load_state,
+                     entity.loaded, entity.visible, entity.visibility_pinned,
+                     self._clip_statistics.get(id(entity)))
+        previous = getattr(item, "_summary_signature", None)
+        if signature == previous:
+            return False
+        item._summary_signature = signature
+        renamed = previous is None or signature[:2] != previous[:2]
+        if renamed:
+            item.setText(0, entity.name)
+            item.setData(0, SEARCH_ROLE, f"{entity.name}\n{entity.path or ''}".casefold())
+        summary = self._summary(entity)
+        item.setText(1, summary)
+        item.setToolTip(0, f"{entity.path or entity.name}\n{summary}")
+        item.setToolTip(1, summary)
         item.setCheckState(0, Qt.Checked if entity.visible else Qt.Unchecked)
+        return renamed
+
+    def update_entities(self, entities):
+        self._updating = True
+        renamed = False
+        try:
+            for entity in entities:
+                if id(entity) in self._items:
+                    renamed |= self._update_item(entity)
+        finally:
+            self._updating = False
+        if self._filter_query and renamed:
+            self._refresh_chrome()
 
     def update_entity(self, entity):
-        if id(entity) in self._items:
-            self._updating = True
-            self._update_item(entity)
-            self._updating = False
-            if self._filter_query:
-                self._refresh_chrome()
+        self.update_entities((entity,))
 
     def set_clip_statistics(self, statistics):
         self._clip_statistics = statistics
-        for entity in self._entities:
-            self.update_entity(entity)
+        self.update_entities(self._entities)
 
     def remove_entity(self, entity):
         item = self._items.pop(id(entity), None)
@@ -929,7 +997,8 @@ class ScenePanel(QWidget):
         previous = self.list.currentItem()
         self.list.setCurrentItem(item, 0, (QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows))
         self.list.scrollToItem(item)
-        if previous is not item:
+        # Qt may have moved the cursor to a hidden source when its result was removed.
+        if previous is not item or not entity.visible:
             self.entity_selected.emit(entity)
 
     def set_visible(self, entity, visible):
@@ -1000,6 +1069,7 @@ class ScenePanel(QWidget):
         self.list.setVisible(has_items and any_match)
         self.no_matches.setVisible(has_items and not any_match)
         self.empty.setVisible(not has_items)
+        self.scene_title.setText("场景" if has_items else "开始")
 
     def _on_visibility(self, item, column):
         entity = item.data(0, ENTITY_ROLE)

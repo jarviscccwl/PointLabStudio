@@ -16,6 +16,9 @@ class CapturePair:
 
 def capture_directory(entry):
     path = Path(entry.source.path)
+    directory = getattr(entry.source.info, "metadata", {}).get("capture_directory")
+    if directory:
+        return os.path.normcase(os.path.normpath(directory))
     format_name = getattr(entry.source.info, "format", "")
     bag_names = ("bag", "rosbag", "rosbag2")
     if (format_name == "ROS2 bag" and path.suffix.casefold() not in (".db3", ".mcap")
@@ -37,13 +40,14 @@ def suggest_pair(entries, *, basis="record", tolerance_ns=50_000_000, offset_ns=
     Input frames are never filtered or reordered.
     """
     clouds = [entry for entry in entries if entry.stream.kind == "pointcloud" and entry.frames]
-    cameras = [entry for entry in entries if entry.stream.kind == "image" and entry.frames]
+    cameras = {}
+    for entry in entries:
+        if entry.stream.kind == "image" and entry.frames:
+            cameras.setdefault(capture_directory(entry), []).append(entry)
     choices = []
     matchers = {}
     for priority, cloud in enumerate(clouds):
-        for camera in cameras:
-            if capture_directory(cloud) != capture_directory(camera):
-                continue
+        for camera in cameras.get(capture_directory(cloud), ()):
             if camera.key not in matchers:
                 matchers[camera.key] = TimestampMatcher(camera.frames, basis, offset_ns)
             matcher = matchers[camera.key]
@@ -55,5 +59,10 @@ def suggest_pair(entries, *, basis="record", tolerance_ns=50_000_000, offset_ns=
                         first = position
                     count += 1
             pair = CapturePair(cloud.key, camera.key, first, count)
-            choices.append(((not count, priority, -count, camera.key), pair))
+            role = getattr(camera.stream, "metadata", {}).get("role")
+            paired_color = role == "color" and camera.source is cloud.source
+            choices.append(((not count, priority, not paired_color, role == "depth",
+                             -count, camera.key), pair))
+        if any(pair.matches for _, pair in choices):
+            break
     return min(choices, key=lambda choice: choice[0])[1] if choices else None

@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import sys
 
+from core import __version__
+
 
 def build_parser():
     parser = argparse.ArgumentParser(description="PointLabStudio — 点云综合处理平台")
+    parser.add_argument("--version", action="version", version=f"PointLab Studio {__version__}")
     parser.add_argument("path", nargs="?", default=None, help="点云文件或点云目录")
     parser.add_argument("--background", choices=["dark", "light"], default=None,
                         help="背景主题（默认沿用上次设置）")
@@ -70,7 +73,9 @@ def main(argv=None):
 
     app = QApplication(sys.argv[:1] if argv is not None else sys.argv)
     app.setApplicationName("PointLabStudio")
-    from core import __version__
+    if sys.platform.startswith("linux"):
+        app.setDesktopFileName("pointlabstudio")
+        app.setApplicationDisplayName("PointLab Studio")
     app.setApplicationVersion(__version__)
     app.setWindowIcon(QIcon(str(Path(__file__).resolve().parents[1] / "resources" / "app.svg")))
     app.setOrganizationName("PointLabStudio")

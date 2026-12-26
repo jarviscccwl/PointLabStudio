@@ -1,5 +1,6 @@
 """Build on the target macOS or Ubuntu architecture."""
 import sys
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, copy_metadata
@@ -12,9 +13,15 @@ if sys.platform not in ("darwin", "linux"):
     raise RuntimeError("Build this spec on macOS or Linux, not Windows.")
 
 datas = [(str(root / "resources" / pattern), "resources") for pattern in ("*.svg", "*.png")]
+datas.append((str(root / "resources" / "guides" / "*.png"), "resources/guides"))
 for package in ("pygfx.data_files", "pygfx.renderers.wgpu.wgsl", "wgpu", "dash", "plotly"):
     datas += collect_data_files(package)
-for package in ("open3d", "numpy", "scipy", "pygfx", "wgpu", "rendercanvas", "laspy", "pye57", "dash", "plotly"):
+# Both Open3D distributions export the same Python package.
+try:
+    datas += copy_metadata("open3d-cpu")
+except PackageNotFoundError:
+    datas += copy_metadata("open3d")
+for package in ("numpy", "scipy", "pygfx", "wgpu", "rendercanvas", "laspy", "pye57", "dash", "plotly"):
     datas += copy_metadata(package)
 binaries = []
 for package in ("open3d", "wgpu", "pye57"):
@@ -35,8 +42,10 @@ a = Analysis(
               "ipykernel", "debugpy", "jupyter_client", "jupyter_core", "torch", "tensorflow", "mitsuba"],
 )
 if sys.platform == "linux":
-    # Use Ubuntu's C++ runtime so newer host Vulkan drivers can load. The DEB
-    # declares libstdc++6/libgcc-s1 dependencies; do not override their ABI.
+    # Load Ubuntu's own GLib, OpenSSL and graphics stack. Bundling Jammy's
+    # system libraries can break newer GTK themes and Vulkan drivers.
+    a.exclude_system_libraries()
+    # A wheel may also supply its own copy of the C++ runtime.
     a.binaries = [entry for entry in a.binaries if not Path(entry[0]).name.startswith(
         ("libstdc++.so", "libgcc_s.so"))]
 pyz = PYZ(a.pure)

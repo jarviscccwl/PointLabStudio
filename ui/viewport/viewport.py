@@ -1,9 +1,4 @@
-"""3D 视口：pygfx（wgpu GPU 渲染）嵌入 Qt。
-
-- 任意规模点云同一个视口展示（Auto-Ingest 分级在 core 层完成）
-- 键盘控制：R/C/+/-/WASD/QE/←→
-- 背景渐变（深/浅主题）、坐标轴、地面网格、GPU 裁剪盒
-"""
+"""嵌入 Qt 的 pygfx 点云视口与交互工具。"""
 
 from __future__ import annotations
 
@@ -16,14 +11,20 @@ from PySide6.QtCore import QEvent, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QApplication, QLabel, QWidget
 from rendercanvas.qt import RenderCanvas
+from rendercanvas.utils import asyncs
+from shiboken6 import isValid
 
 import pygfx as gfx
 
 from core.color.colormaps import compute_colors
 from core.geometry import lod
+from ui.theme.tokens import get_theme
+from ui.viewport.view_strip import DIRECTIONS, MetricScale, ViewStrip
 from ui.viewport.annotation_overlay import AnnotationOverlay, annotation_corners
 
-# 转盘相机手感：旋转灵敏度（弧度/像素）、滚轮缩放步长。
+# Use Qt timers so no precision-timer thread can post to destroyed Qt objects during exit.
+asyncs.USE_THREADED_TIMER = False
+
 ORBIT_SPEED = 0.0045
 ZOOM_STEP = 0.90
 
@@ -85,7 +86,9 @@ class _SelectionRubber(QWidget):
             painter.drawRect(int(min(x0, x1)), int(min(y0, y1)),
                              int(abs(x1 - x0)), int(abs(y1 - y0)))
         else:
-            painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in data]))
+            color.setAlpha(28)
+            painter.setBrush(color)
+            painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in data]))
         painter.end()
 
 
@@ -114,7 +117,7 @@ class PointCloudViewport(RenderCanvas):
     clip_statistics_changed = Signal(object)
 
     def __init__(self, theme: str = "dark", parent=None):
-        super().__init__(parent=parent, max_fps=120)
+        super().__init__(parent=parent, min_fps=0, max_fps=120)
         self.setFocusPolicy(Qt.StrongFocus)
 
         self.theme = theme
@@ -132,6 +135,8 @@ class PointCloudViewport(RenderCanvas):
         # 双击把旋转中心设为鼠标下的点。自己维护球坐标，避免 OrbitController 绕原点旋转。
         self.controller = None
         self._fixed_view = False
+        self._view_motion = None
+        self._dirty = False
         self._walk_remaining = 0.0
         self._walk_velocity = 0.0
         self._pivot = np.zeros(3, dtype=np.float64)
@@ -150,13 +155,11 @@ class PointCloudViewport(RenderCanvas):
         self.entities: list = []
         self.mesh_entities: list = []
         self._mesh_objs: list = []
-        self._points_objs: list = []
-        self._point_entities: list = []
         self._render_cache: dict = {}  # id(entity) -> (签名, 渲染对象, entity)
         self._proj_cache: dict = {}  # (id(xyz), n) -> (相机键, sx, sy, depth, ok)
         self._clip_box: Optional[tuple] = None  # (min3, max3)
         self._overlays: list = []
-        self._grid_visible = True
+        self._grid_visible = False
 
         self._axis_obj = None
         self._axis_group = None
@@ -184,9 +187,8 @@ class PointCloudViewport(RenderCanvas):
         self._last_recovery_at = 0.0
         self._lod_state: dict[int, int] = {}
         self._lod_metrics: dict = {}
-        self._lod_counts: dict[int, int] = {}  # 脏标记：只在场景/相机变化后实际提交 GPU 帧
 
-        # P4：交互模式（测量 / 选点）
+        # 交互模式（测量 / 选点）
         self._mode = None
         self.box_input_enabled = False
         self._measure_pts = []
@@ -204,7 +206,7 @@ class PointCloudViewport(RenderCanvas):
         self.selection_label.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.selection_label.hide()
 
-        # E18：框选/套索
+        # 框选/套索
         self._sel_mode = None            # None / "box" / "lasso"
         self._sel_dragging = False
         self._sel_start = None
@@ -216,25 +218,22 @@ class PointCloudViewport(RenderCanvas):
         # RenderCanvas 的内层 QWidget 消费鼠标事件，不会传到外层工具处理器。
         self._subwidget.installEventFilter(self)
 
-        # 空状态引导（Apple 式空态）
+        self.view_strip = ViewStrip(self)
+        self.metric_scale = MetricScale(self)
         self.empty_label = None
         self._ensure_empty_label()
-
+        self._sync_view_size()
         self.request_draw(self._animate)
         self._render_watchdog = QTimer(self)
         self._render_watchdog.setInterval(250)
-        self._render_watchdog.timeout.connect(self._check_render_health)
+        self._render_watchdog.timeout.connect(self._check_pending_draw)
         self._render_watchdog.start()
 
     # ---------------- 空状态标签 ----------------
     def _ensure_empty_label(self):
         """创建/校验空状态标签（跨主题切换后 Qt 对象可能失效，需重建）。"""
-        try:
-            import shiboken6
-            if self.empty_label is not None and shiboken6.isValid(self.empty_label):
-                return self.empty_label
-        except Exception:
-            pass
+        if self.empty_label is not None and isValid(self.empty_label):
+            return self.empty_label
 
         label = QLabel("拖入点云文件或文件夹", self)
         label.setObjectName("bigTitle")
@@ -256,21 +255,20 @@ class PointCloudViewport(RenderCanvas):
         self._layout_overlays()
 
     def _layout_overlays(self):
-        for w in getattr(self, "_overlays", []):
-            try:
-                w.adjustSize()
-                w.move((self.width() - w.width()) // 2, self.height() - w.height() - 20)
-            except Exception:
-                pass
+        for widget in self._overlays:
+            if isValid(widget):
+                widget.adjustSize()
+                widget.move((self.width() - widget.width()) // 2, self.height() - widget.height() - 20)
 
     def set_grid_visible(self, visible: bool):
+        if self._grid_visible == bool(visible):
+            return
         self._grid_visible = bool(visible)
+        if self._grid_visible:
+            self._ensure_helpers()
         if self._grid_obj is not None:
-            try:
-                self._grid_obj.visible = self._grid_visible
-                self._needs_draw = True
-            except Exception:
-                pass
+            self._grid_obj.visible = self._grid_visible
+            self._needs_draw = True
 
     # ---------------- 渲染循环 ----------------
     def snapshot_rgb(self):
@@ -283,6 +281,21 @@ class PointCloudViewport(RenderCanvas):
         if pixels.ndim != 3 or pixels.shape[2] < 3:
             raise RuntimeError("无法获取当前点云画面")
         return np.ascontiguousarray(pixels[..., :3])
+
+    def snapshot_image(self):
+        """Capture an exportable frame including the orthographic scale, without toolbar chrome."""
+        from ui.widgets.data_view import image_to_qimage
+
+        image = image_to_qimage(self.snapshot_rgb())
+        if not self.metric_scale.isHidden():
+            painter = QPainter(image)
+            try:
+                painter.scale(image.width()/self.width(), image.height()/self.height())
+                painter.translate(self.metric_scale.pos())
+                self.metric_scale.draw(painter)
+            finally:
+                painter.end()
+        return image
 
     def stop(self):
         """停止渲染循环（关闭前调用，避免画布销毁后 wgpu 回调仍触发）。"""
@@ -304,13 +317,34 @@ class PointCloudViewport(RenderCanvas):
         finally:
             self.close()
 
+    @property
+    def _needs_draw(self):
+        return self._dirty
+
+    @_needs_draw.setter
+    def _needs_draw(self, value):
+        if value and not self._dirty:
+            self._dirty_since = time.monotonic()
+            if getattr(self, "_running", False):
+                self.request_draw()
+        self._dirty = value
+
+    def _check_pending_draw(self):
+        if self._needs_draw and time.monotonic() - self._dirty_since >= 1:
+            self._check_render_health()
+
     def _animate(self):
         if not self._running:
             return
         now = time.monotonic()
-        dt = min(max(now - self._last_frame_time, 0.0), 0.1)
+        elapsed = now - self._last_frame_time
+        dt = min(max(elapsed, 0.0), 0.1)
         self._last_frame_time = now
+        if elapsed >= .5:
+            self._fps_frames = 0
         try:
+            if self._view_motion is not None:
+                self._step_view(now)
             self._step_zoom_animation(dt)
             self._step_walk_animation(dt)
             if self._needs_draw:
@@ -318,12 +352,13 @@ class PointCloudViewport(RenderCanvas):
                 self._annotation_overlay.update_labels()
                 self.renderer.render(self.scene, self.camera)
                 self._render_failures = 0
+                if not self._fps_frames:
+                    self._fps_time = now
                 self._fps_frames += 1
-            if now - self._fps_time >= 0.5:
-                if self._fps_frames:
-                    self.fps_updated.emit(self._fps_frames / (now - self._fps_time))
-                self._fps_frames = 0
-                self._fps_time = now
+                if now - self._fps_time >= .5:
+                    self.fps_updated.emit((self._fps_frames - 1) / (now - self._fps_time))
+                    self._fps_frames = 1
+                    self._fps_time = now
         except Exception as error:
             # A dirty frame must survive a failed overlay/render operation.
             # In particular, do not let an exception skip scheduling the next draw.
@@ -334,7 +369,8 @@ class PointCloudViewport(RenderCanvas):
             if self._render_failures == 3:
                 self.render_problem.emit(f"点云显示暂时异常，请重新加载该话题。{error}")
         finally:
-            if self._running:
+            if self._running and (self._needs_draw or self._zoom_animating
+                                  or self._walk_remaining or self._view_motion is not None):
                 self.request_draw()
 
     def _check_render_health(self):
@@ -389,9 +425,8 @@ class PointCloudViewport(RenderCanvas):
 
     # ---------------- 场景搭建 ----------------
     def _theme_colors(self):
-        if self.theme == "light":
-            return "#EDEDF0", "#D8D8DD", "#B9B9C0"
-        return "#101016", "#050507", "#5A5A66"
+        colors = get_theme(self.theme)
+        return colors["viewport_top"], colors["viewport_bottom"], colors["grid"]
 
     def _tool_color(self):
         return "#A65300" if self.theme == "light" else (1.0, 0.72, 0.25, 1.0)
@@ -399,36 +434,14 @@ class PointCloudViewport(RenderCanvas):
     def _apply_background(self):
         top, bottom, _ = self._theme_colors()
         if self._background is not None:
-            try:
-                self.scene.remove(self._background)
-            except Exception:
-                pass
-        bg = None
-        try:
-            bg = gfx.Background(None, gfx.BackgroundMaterial(top, bottom))
-        except Exception:
-            try:
-                bg = gfx.Background(gfx.BackgroundMaterial(None, (top, top, bottom, bottom)),
-                                    gfx.plane_geometry(1, 1))
-            except Exception:
-                try:
-                    bg = gfx.Background(gfx.BackgroundMaterial(None, (top, top, bottom, bottom)),
-                                        gfx.plane_geometry(1, 1))
-                except Exception:
-                    bg = None
-        self._background = bg
-        if bg is not None:
-            self.scene.add(bg)
-            try:
-                self.scene.background = bg
-            except Exception:
-                pass
+            self.scene.remove(self._background)
+        self._background = gfx.Background(None, gfx.BackgroundMaterial(top, bottom))
+        self.scene.add(self._background)
 
     def _ensure_helpers(self):
         """坐标轴 + 地面网格：z-up 场景，网格放平贴在数据底部。"""
         extent = self._scene_extent()
         size = max(extent, 1.0)
-        bounds = self._scene_bounds()
 
         # 坐标轴：3 条细线 + 原点小圆点（简洁，替代粗箭头）
         axis_size = size * 0.045
@@ -454,22 +467,16 @@ class PointCloudViewport(RenderCanvas):
             except Exception:
                 self._axis_group = None
         if self._axis_group is not None:
-            try:
-                self._axis_group.local.scale = (axis_size, axis_size, axis_size)
-            except Exception:
-                pass
+            self._axis_group.local.scale = (axis_size, axis_size, axis_size)
 
         # 地面网格：pygfx GridHelper 默认躺在 XZ 平面（y-up 约定），
         # 需绕 X 轴旋转 90° 才与 z-up 数据的地面平行。
-        if hasattr(gfx, "GridHelper"):
+        if self._grid_visible and hasattr(gfx, "GridHelper"):
             grid_size = size * 1.6
             divisions = max(10, min(80, int(grid_size / 10)))
             if self._grid_obj is not None and (
                     self._grid_theme != self.theme or self._grid_divisions != divisions):
-                try:
-                    self.scene.remove(self._grid_obj)
-                except Exception:
-                    pass
+                self.scene.remove(self._grid_obj)
                 self._grid_obj = None
             if self._grid_obj is None:
                 try:
@@ -479,7 +486,6 @@ class PointCloudViewport(RenderCanvas):
                                                     thickness=1, color1=c1, color2=c2)
                     # 绕 X 轴 +90°（四元数顺序 x,y,z,w）：XZ 平面 → XY 地面
                     self._grid_obj.local.rotation = (0.70710678, 0.0, 0.0, 0.70710678)
-                    self._grid_obj.visible = self._grid_visible
                     self._grid_theme = self.theme
                     self._grid_base_size = grid_size
                     self._grid_divisions = divisions
@@ -488,19 +494,14 @@ class PointCloudViewport(RenderCanvas):
                     self._grid_obj = None
 
             if self._grid_obj is not None:
-                try:
-                    scale = grid_size / self._grid_base_size
-                    self._grid_obj.local.scale = (scale, scale, scale)
-                except Exception:
-                    pass
+                scale = grid_size / self._grid_base_size
+                self._grid_obj.local.scale = (scale, scale, scale)
+                bounds = self._scene_bounds()
                 if bounds is not None:
                     mn, mx = bounds
                     cx, cy = (mn[0] + mx[0]) / 2.0, (mn[1] + mx[1]) / 2.0
                     ground_z = float(mn[2]) - size * 0.002
-                    try:
-                        self._grid_obj.local.position = (cx, cy, ground_z)
-                    except Exception:
-                        pass
+                    self._grid_obj.local.position = (cx, cy, ground_z)
 
     def _scene_extent(self) -> float:
         total = 0.0
@@ -580,7 +581,7 @@ class PointCloudViewport(RenderCanvas):
 
     def _apply_clip_planes(self):
         planes = self._clip_planes()
-        for obj in self._points_objs:
+        for _, obj, _ in self._render_cache.values():
             obj.material.clipping_planes = planes
         self._annotation_overlay.update_clip_planes()
 
@@ -781,14 +782,12 @@ class PointCloudViewport(RenderCanvas):
     def _build_points(self, entity):
         """创建可复用的点云缓冲；裁剪由材质的世界坐标平面完成。"""
         xyz = entity.xyz
-        colors = compute_colors(entity)
         budget = self._lod_budget_for(entity)
         self._lod_state[id(entity)] = budget
         sample = lod.select_lod_indices(len(xyz), budget)
         if sample is not None:
             xyz = xyz[sample]
-            colors = colors[sample] if colors is not None else None
-        self._lod_counts[id(entity)] = int(len(xyz))
+        colors = compute_colors(entity, sample=sample)
         rgba = np.empty((len(xyz), 4), dtype=np.float32)
         if colors is not None:
             rgba[:, :3] = colors
@@ -811,11 +810,8 @@ class PointCloudViewport(RenderCanvas):
 
     def set_point_size(self):
         """点大小只改材质，不重建几何/不重算颜色。"""
-        for obj, entity in zip(self._points_objs, self._point_entities):
-            try:
-                obj.material.size = entity.point_size
-            except Exception:  # noqa: BLE001
-                pass
+        for _, obj, entity in self._render_cache.values():
+            obj.material.size = entity.point_size
         self._needs_draw = True
 
     def _update_lod(self):
@@ -849,31 +845,20 @@ class PointCloudViewport(RenderCanvas):
             cached = self._render_cache.get(id(entity))
             if cached is not None and cached[0] == signature:
                 obj = cached[1]
-                try:
-                    obj.material.size = entity.point_size
-                except Exception:  # noqa: BLE001
-                    pass
+                obj.material.size = entity.point_size
             else:
                 if cached is not None:
-                    try:
-                        self.scene.remove(cached[1])
-                    except Exception:  # noqa: BLE001
-                        pass
+                    self.scene.remove(cached[1])
                 obj = self._build_points(entity)
                 if obj is None:
                     continue
                 self.scene.add(obj)
             live[id(entity)] = (signature, obj, entity)
 
-        for key, (_, obj, _entity) in list(self._render_cache.items()):
+        for key, (_, obj, _) in self._render_cache.items():
             if key not in live:
-                try:
-                    self.scene.remove(obj)
-                except Exception:  # noqa: BLE001
-                    pass
+                self.scene.remove(obj)
         self._render_cache = live
-        self._points_objs = [item[1] for item in live.values()]
-        self._point_entities = [item[2] for item in live.values()]
         self._lod_state = {key: self._lod_state[key] for key in live if key in self._lod_state}
         self._lod_metrics = {key: self._lod_metrics[key] for key in live
                              if key in self._lod_metrics}
@@ -887,7 +872,8 @@ class PointCloudViewport(RenderCanvas):
 
         self._ensure_helpers()
         self._set_empty_visible(not visible_any)
-        self._center_empty_label()
+        self.view_strip.place()
+        self.metric_scale.sync()
 
         self._schedule_clip_statistics()
 
@@ -908,10 +894,7 @@ class PointCloudViewport(RenderCanvas):
 
     def _refresh_meshes(self):
         for obj in self._mesh_objs:
-            try:
-                self.scene.remove(obj)
-            except Exception:  # noqa: BLE001
-                pass
+            self.scene.remove(obj)
         self._mesh_objs = []
         for item in self.mesh_entities:
             if not item.visible or item.vertices is None or len(item.vertices) == 0:
@@ -931,29 +914,88 @@ class PointCloudViewport(RenderCanvas):
                 continue
 
     # ---------------- 相机 ----------------
+    def _bounds(self):
+        bounds = [self._scene_bounds()]
+        bounds.extend(m.bounds() for m in self.mesh_entities if m.visible)
+        bounds = [b for b in bounds if b is not None]
+        if bounds:
+            return np.min([b[0] for b in bounds], axis=0), np.max([b[1] for b in bounds], axis=0)
+
     def reset_view(self):
-        bounds = [e.bounds() for e in self.entities if e.visible and e.xyz is not None and len(e.xyz)]
-        bounds += [m.bounds() for m in self.mesh_entities if m.visible and m.vertices is not None]
-        if not bounds:
-            return
-        mn = np.min([b[0] for b in bounds], axis=0)
-        mx = np.max([b[1] for b in bounds], axis=0)
-        center = (mn + mx) / 2.0
-        extent = float(np.linalg.norm(mx - mn)) or 1.0
+        bounds = self._bounds()
+        if bounds:
+            self._fit_bounds(*bounds)
 
-        front = np.array([0.0, -1.0, 0.45], dtype=np.float64)
-        front /= np.linalg.norm(front)
-        dist = extent * 1.15
-
-        self._pivot = np.asarray(center, dtype=np.float64)
-        self._distance = float(dist)
-        self._yaw = np.deg2rad(-90.0)
-        self._pitch = np.deg2rad(24.2)
+    def _fit_bounds(self, mn, mx):
+        self._view_motion = None
+        self.view_strip.select(None)
+        self.camera.fov = 50
+        self._pivot = np.asarray((mn + mx) / 2, dtype=np.float64)
+        self._distance = float(np.linalg.norm(mx - mn) or 1.0) * 1.15
+        self._yaw, self._pitch = np.deg2rad([-90.0, 24.2])
         self._sync_zoom()
         self._apply_camera()
 
+    def set_standard_view(self, key, *, animate=False):
+        _, _, yaw, pitch = DIRECTIONS[key]
+        bounds = self._bounds()
+        if not bounds:
+            return
+        mn, mx = bounds
+        size = mx - mn
+        axes = {"front": (0, 2), "back": (0, 2), "left": (1, 2),
+                "right": (1, 2), "top": (0, 1), "bottom": (0, 1)}
+        x, y = axes[key]
+        aspect = max(1, self.width()) / max(1, self.height())
+        distance = max(size[x] / aspect, size[y], 1e-3) * 1.16
+        self.set_fixed_view(False)
+        self.camera.fov = 0
+        self.camera.depth = max(1, float(np.linalg.norm(size)) * 2)
+        self.view_strip.select(key)
+        angles = np.deg2rad([yaw, pitch])
+        target = np.r_[angles, (mn + mx) / 2, distance]
+        start = np.r_[self._yaw, self._pitch, self._pivot, self._distance]
+        start[:2] = angles + (start[:2] - angles + np.pi) % (2 * np.pi) - np.pi
+        self._view_motion = (time.monotonic(), start, target) if animate else None
+        if not animate:
+            self._set_orbit(target)
+        self._needs_draw = True
+
+    def set_orbit_pose(self, pivot, yaw, pitch, distance, orthographic):
+        self.set_fixed_view(False)
+        self._view_motion = None
+        self.view_strip.select(None)
+        self.camera.fov = 0 if orthographic else 50
+        self._set_orbit(np.r_[np.deg2rad([yaw, pitch]), pivot, distance])
+        self._update_lod()
+
+    def _set_orbit(self, values):
+        self._yaw, self._pitch = values[:2]
+        self._pivot = values[2:5].copy()
+        self._distance = float(values[5])
+        self._sync_zoom()
+        self._apply_camera()
+
+    def _step_view(self, now):
+        start_time, start, target = self._view_motion
+        t = min(1, (now - start_time) / .24)
+        if t >= 1:
+            self._view_motion = None
+            self._set_orbit(target)
+            self._update_lod()
+        else:
+            self._set_orbit(start + (target - start) * (t*t*(3-2*t)))
+
+    def _sync_ortho(self):
+        if self.camera.fov == 0:
+            self.camera.height = self._distance
+            self.camera.width = self._distance * max(self.width(), 1) / max(self.height(), 1)
+        if hasattr(self, "metric_scale"):
+            self.metric_scale.sync()
+
     def _apply_camera(self):
         """沿球面旋转，用连续的上方向穿过俯仰极点。"""
+        self._sync_ortho()
         ce = float(np.cos(self._pitch))
         offset = np.array([np.cos(self._yaw) * ce, np.sin(self._yaw) * ce,
                            np.sin(self._pitch)], dtype=np.float64)
@@ -968,6 +1010,8 @@ class PointCloudViewport(RenderCanvas):
 
     def orbit_camera(self, dx: float, dy: float):
         """左键拖拽：水平绕世界 Z 轴、垂直连续旋转完整一周。"""
+        self._view_motion = None
+        self.view_strip.select(None)
         position = np.array(self.camera.local.position, copy=True)
         speed = ORBIT_SPEED
         mods = QApplication.keyboardModifiers() if QApplication.instance() else Qt.NoModifier
@@ -986,6 +1030,11 @@ class PointCloudViewport(RenderCanvas):
     def set_fixed_view(self, enabled: bool):
         self._sync_zoom()
         self._fixed_view = bool(enabled)
+        if enabled and self.camera.fov == 0:
+            self._view_motion = None
+            self.camera.fov = 50
+            self.view_strip.select(None)
+            self._needs_draw = True
         self.navigation_changed.emit(self._fixed_view)
 
     def _walk_direction(self):
@@ -1012,6 +1061,7 @@ class PointCloudViewport(RenderCanvas):
             self._update_lod()
 
     def _pan_pixels(self, dx: float, dy: float):
+        self._view_motion = None
         view = np.asarray(self.camera.view_matrix, dtype=np.float64)
         rot = np.linalg.inv(view)[:3, :3]
         right = rot[:, 0]
@@ -1027,7 +1077,9 @@ class PointCloudViewport(RenderCanvas):
         """滚轮缩放：只更新目标距离，真正的距离由渲染循环阻尼逼近。"""
         if not np.isfinite(notches) or abs(notches) < 1e-9:
             return
+        self._view_motion = None
         if self._fixed_view:
+            self._needs_draw = True
             self._walk_remaining += float(np.clip(notches, -100, 100)) * self._pan_step() * 5
             return
         base = self._zoom_target if self._zoom_animating else self._distance
@@ -1092,22 +1144,9 @@ class PointCloudViewport(RenderCanvas):
         self._apply_camera()
 
     def focus_entity(self, entity):
-        """聚焦到单个实体（工程树右键/双击）。"""
-        b = entity.bounds()
-        if b is None:
-            return
-        mn, mx = b
-        center = (mn + mx) / 2.0
-        extent = float(np.linalg.norm(mx - mn)) or 1.0
-
-        front = np.array([0.0, -1.0, 0.45], dtype=np.float64)
-        front /= np.linalg.norm(front)
-        self._pivot = np.asarray(center, dtype=np.float64)
-        self._distance = float(extent * 1.15)
-        self._yaw = np.deg2rad(-90.0)
-        self._pitch = np.deg2rad(24.2)
-        self._sync_zoom()
-        self._apply_camera()
+        bounds = entity.bounds()
+        if bounds:
+            self._fit_bounds(*bounds)
 
     def camera_state(self) -> dict:
         """可序列化相机状态（工程保存用）。"""
@@ -1118,6 +1157,7 @@ class PointCloudViewport(RenderCanvas):
             "yaw": float(self._yaw),
             "pitch": float(self._pitch),
             "fov": float(self.camera.fov),
+            "depth": float(self.camera.depth),
             "fixed_view": self._fixed_view,
         }
 
@@ -1139,7 +1179,13 @@ class PointCloudViewport(RenderCanvas):
                 np.clip(offset[2] / self._distance, -1.0, 1.0))))
             self._yaw = float(state.get("yaw", np.arctan2(offset[1], offset[0])))
             self._sync_zoom()
+            self._view_motion = None
+            self.camera.depth = float(state.get("depth", self.camera.depth))
+            self._sync_ortho()
             self.set_fixed_view(state.get("fixed_view", False))
+            self.view_strip.select(next((k for k, (_, _, yaw, pitch) in DIRECTIONS.items()
+                                         if self.camera.fov == 0 and abs(self._yaw - np.deg2rad(yaw)) < 1e-7
+                                         and abs(self._pitch - np.deg2rad(pitch)) < 1e-7), None))
             self._needs_draw = True
             return True
         except Exception:  # noqa: BLE001
@@ -1172,30 +1218,25 @@ class PointCloudViewport(RenderCanvas):
         except Exception:
             pass
 
-    # ---------------- P4：测量与选点 ----------------
+    # ---------------- 测量与选点 ----------------
     def set_interaction_mode(self, mode):
-        mode = mode if mode in ("measure", "select", "box") else None
+        mode = mode if mode in ("measure", "select", "box", "lasso") else None
         if mode == self._mode:
             return
-        # 用控制器的 enabled 开关暂停相机交互（remove_event_handler 需按事件类型移除，
-        # 直接传 controller 是无效的，会导致拖拽时相机仍在旋转）
         if self.controller is not None:
-            try:
-                self.controller.enabled = mode is None
-            except Exception:
-                pass
+            self.controller.enabled = mode is None
+        self.clear_selection_runtime()
         self._mode = mode
-        self._sel_mode = "box" if mode == "box" else None
-        if self._sel_mode is None:
-            self._cancel_selection_drag()
+        self._sel_mode = mode if mode in ("box", "lasso") else None
         self.setCursor(Qt.CrossCursor if mode else Qt.ArrowCursor)
         if mode != "measure":
             self._clear_measurement()
         if mode != "select":
             self.clear_selection()
-        if mode in ("box", "lasso"):
-            label = "框选" if mode == "box" else "套索"
-            self._show_point_info(f"{label}模式：拖拽框选/圈选点云（Esc 退出）")
+        if mode == "lasso":
+            self._show_point_info("拖动圈选 · 在「处理」中提取或剔除选中点 · Esc 退出")
+        elif mode == "box":
+            self._show_point_info("拖动矩形框选点云 · Esc 退出")
         elif mode == "measure":
             self.measure_label.setText("测量模式：连续点击点云加点（Esc 清除）")
             self.measure_label.adjustSize()
@@ -1223,10 +1264,15 @@ class PointCloudViewport(RenderCanvas):
             lo_x, hi_x = min(x0, x1), max(x0, x1)
             lo_y, hi_y = min(y0, y1), max(y0, y1)
         else:
-            poly = np.asarray(self._sel_points + [(x1, y1)], dtype=np.float64)
-            if len(poly) < 3:
+            import cv2
+
+            poly = np.rint(self._sel_points + [(x1, y1)]).astype(np.int32)
+            if len(poly) < 3 or cv2.contourArea(cv2.convexHull(poly)) < 1:
                 return []
-            inside = _points_in_polygon
+            # Rasterize once. A per-vertex ray test gets expensive on full-resolution clouds.
+            w, h = self.width(), self.height()
+            mask = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(mask, [poly], 1)
 
         result = []
         for entity in list(self.entities):
@@ -1235,9 +1281,11 @@ class PointCloudViewport(RenderCanvas):
             sx, sy, _depth, ok = self._project_points(entity.xyz)
             if mode == "box":
                 hit = ok & (sx >= lo_x) & (sx <= hi_x) & (sy >= lo_y) & (sy <= hi_y)
+                indices = np.flatnonzero(hit)
             else:
-                hit = ok & inside(sx, sy, poly)
-            indices = np.nonzero(hit)[0]
+                inside = ok & (sx >= 0) & (sx < w) & (sy >= 0) & (sy < h)
+                ids = np.flatnonzero(inside)
+                indices = ids[mask[sy[ids].astype(np.intp), sx[ids].astype(np.intp)] != 0]
             if len(indices):
                 result.append((entity, indices))
         return result
@@ -1250,10 +1298,11 @@ class PointCloudViewport(RenderCanvas):
         parts = []
         for entity, indices in selection:
             parts.append(np.asarray(entity.xyz[indices], dtype=np.float32))
-        xyz = np.concatenate(parts, axis=0)
+        xyz = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
         if not len(xyz):
             return
-        size = max((getattr(e, "point_size", 2.0) for e, _ in selection), default=2.0) * 1.6
+        # Keep the selection visible even with subpixel points.
+        size = max(2.0, max(e.point_size for e, _ in selection) * 1.6)
         obj = gfx.Points(
             gfx.Geometry(positions=xyz),
             gfx.PointsMaterial(size=size, size_space="screen",
@@ -1267,10 +1316,7 @@ class PointCloudViewport(RenderCanvas):
 
     def _clear_selection_highlight(self):
         if self._sel_highlight is not None:
-            try:
-                self.scene.remove(self._sel_highlight)
-            except Exception:
-                pass
+            self.scene.remove(self._sel_highlight)
             self._sel_highlight = None
             self._needs_draw = True
 
@@ -1278,10 +1324,7 @@ class PointCloudViewport(RenderCanvas):
         """清除框选高亮与橡皮筋（选择数据由主窗口持有）。"""
         self._cancel_selection_drag()
         self._clear_selection_highlight()
-        try:
-            self.selection_label.hide()
-        except Exception:
-            pass
+        self.selection_label.hide()
 
 
     def _projection_key(self):
@@ -1421,8 +1464,10 @@ class PointCloudViewport(RenderCanvas):
             outline = np.vstack([pts, pts[:1]]) if len(pts) >= 3 else pts
             line = gfx.Line(
                 gfx.Geometry(positions=outline),
-                gfx.LineMaterial(thickness=3, color=self._tool_color()),
+                gfx.LineMaterial(thickness=3, color=self._tool_color(),
+                                 depth_test=False, depth_write=False),
             )
+            line.render_order = 19
             self.scene.add(line)
             self._measure_objs.append(line)
         if len(pts) >= 3:
@@ -1454,10 +1499,7 @@ class PointCloudViewport(RenderCanvas):
 
     def _clear_measurement_objs(self):
         for obj in self._measure_objs:
-            try:
-                self.scene.remove(obj)
-            except Exception:
-                pass
+            self.scene.remove(obj)
         self._measure_objs = []
         self._needs_draw = True
 
@@ -1505,10 +1547,8 @@ class PointCloudViewport(RenderCanvas):
         if self._selection_marker is not None:
             self.scene.remove(self._selection_marker)
             self._selection_marker = None
-        try:
-            self.selection_label.hide()
-        except Exception:
-            pass
+            self._needs_draw = True
+        self.selection_label.hide()
 
     # ---------------- 事件 ----------------
     def eventFilter(self, watched, event):
@@ -1547,31 +1587,26 @@ class PointCloudViewport(RenderCanvas):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        try:
-            w, h = self.width(), self.height()
-            self.camera.aspect = (w / h) if h else 16 / 9
-            if hasattr(self.camera, "set_view_size"):
-                self.camera.set_view_size(w, h)
-        except Exception:
-            pass
+        # A top-level RenderCanvas can resize before its constructor returns.
+        if hasattr(self, "view_strip"):
+            self._sync_view_size()
+
+    def _sync_view_size(self):
+        w, h = max(1, self.width()), max(1, self.height())
+        self.camera.aspect = w / h
+        self._sync_ortho()
+        self.camera.set_view_size(w, h)
         self._center_empty_label()
+        self.view_strip.place()
         self._layout_overlays()
-        try:
-            self._sel_rubber.setGeometry(self.rect())
-        except Exception:
-            pass
+        self._sel_rubber.setGeometry(self.rect())
         self._needs_draw = True
 
     def _center_empty_label(self):
-        label = getattr(self, "empty_label", None)
-        if label is not None:
-            try:
-                import shiboken6
-                if shiboken6.isValid(label):
-                    label.resize(self.width(), 60)
-                    label.move(0, self.height() // 2 - 30)
-            except Exception:
-                pass
+        label = self.empty_label
+        if label is not None and isValid(label):
+            label.resize(self.width(), 60)
+            label.move(0, self.height() // 2 - 30)
 
     def mousePressEvent(self, event):
         self.setFocus()
@@ -1583,7 +1618,10 @@ class PointCloudViewport(RenderCanvas):
             self._sel_dragging = True
             self._sel_start = (float(pos.x()), float(pos.y()))
             self._sel_points = [self._sel_start]
-            self._sel_rubber.set_shape(("box", (pos.x(), pos.y(), pos.x(), pos.y())))
+            if self._sel_mode == "lasso":
+                self._sel_rubber.set_shape(("lasso", self._sel_points))
+            else:
+                self._sel_rubber.set_shape(("box", (pos.x(), pos.y(), pos.x(), pos.y())))
             return
         if self._mode == "measure" and event.button() == Qt.LeftButton:
             pos = event.position()
@@ -1632,8 +1670,14 @@ class PointCloudViewport(RenderCanvas):
             self._move_clip_drag(x, y)
             return
         if self._sel_dragging:
-            x0, y0 = self._sel_start
-            self._sel_rubber.set_shape(("box", (x0, y0, x, y)))
+            if self._sel_mode == "lasso":
+                lx, ly = self._sel_points[-1]
+                if (x - lx)**2 + (y - ly)**2 >= 4:
+                    self._sel_points.append((x, y))
+                    self._sel_rubber.update()
+            else:
+                x0, y0 = self._sel_start
+                self._sel_rubber.set_shape(("box", (x0, y0, x, y)))
             return
         if self._drag is not None:
             mode, lx, ly = self._drag
@@ -1654,20 +1698,18 @@ class PointCloudViewport(RenderCanvas):
             self._finish_clip_drag()
             self._update_lod()
             return
-        if self._sel_dragging:
-            self._sel_dragging = False
+        if self._sel_dragging and event.button() == Qt.LeftButton:
             pos = event.position()
             selection = self._finish_selection(float(pos.x()), float(pos.y()))
+            self._cancel_selection_drag()
             self._apply_selection_highlight(selection)
-            self._sel_rubber.clear_shape()
-            count = int(sum(len(idx) for _, idx in selection))
+            count = sum(len(idx) for _, idx in selection)
             if count:
-                self._show_point_info(
-                    f"已选 {count:,} 个点（{len(selection)} 片点云）· Esc 退出")
-                self.selection_changed.emit(selection)
+                tip = " · 在「处理」中提取或剔除" if self._sel_mode == "lasso" else ""
+                self._show_point_info(f"已选 {count:,} 点{tip} · Esc 退出")
             else:
-                self._show_point_info("框选范围内没有点 · 重新拖拽或 Esc 退出")
-                self.selection_changed.emit([])
+                self._show_point_info("范围内没有点 · 重新拖动或按 Esc 退出")
+            self.selection_changed.emit(selection)
             super().mouseReleaseEvent(event)
             self._update_lod()
             return

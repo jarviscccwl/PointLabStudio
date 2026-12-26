@@ -8,12 +8,34 @@ from dataclasses import replace
 import numpy as np
 from numpy.polynomial import Polynomial
 
-from core.calibration import CameraCalibration, project_points
+from core.calibration import CameraCalibration, project_points, project_with_depth
 from core.object_tracking import Box3D, box_corners
 
 
 _EDGES = ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6),
           (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7))
+
+
+class ImageRectifier:
+    """Keep only the active camera's fixed-point remap for sequential playback."""
+
+    def __init__(self):
+        self._key = self._maps = None
+
+    def apply(self, image, camera):
+        import cv2
+
+        size = (image.shape[1], image.shape[0])
+        matrix = camera.K.copy()
+        matrix[0] *= size[0] / camera.width
+        matrix[1] *= size[1] / camera.height
+        key = size, camera.distortion_model, matrix.tobytes(), camera.D.tobytes()
+        if self._key != key:
+            init = (cv2.fisheye.initUndistortRectifyMap if camera.distortion_model == "equidistant"
+                    else cv2.initUndistortRectifyMap)
+            self._maps = init(matrix, camera.D, np.eye(3), matrix, size, cv2.CV_16SC2)
+            self._key = key
+        return cv2.remap(image, *self._maps, cv2.INTER_LINEAR)
 
 
 def sample_image_colors(xyz: np.ndarray, image: np.ndarray,
@@ -29,15 +51,17 @@ def sample_image_colors(xyz: np.ndarray, image: np.ndarray,
     if (image.ndim not in (2, 3) or not image.shape[0] or not image.shape[1]
             or (image.ndim == 3 and image.shape[2] not in (3, 4))):
         raise ValueError("Image must be a nonempty grayscale, RGB or RGBA array.")
-    pixels, indices = project_points(xyz, calibration, (image.shape[1], image.shape[0]))
+    pixels, indices, depth = project_with_depth(xyz, calibration, (image.shape[1], image.shape[0]))
     if not len(indices):
         return np.empty((0, 3), np.float32), indices
     pixel_indices = pixels.astype(np.intp)
     u, v = pixel_indices.T
-    transform = calibration.T_camera_lidar
-    depth = np.asarray(xyz)[indices] @ transform[2, :3] + transform[2, 3]
-    _, bins = np.unique(v * image.shape[1] + u, return_inverse=True)
-    nearest = np.full(int(bins.max()) + 1, np.inf)
+    bins = v * image.shape[1] + u
+    area = image.shape[0] * image.shape[1]
+    if area > min(8_000_000, 8 * len(indices)):
+        _, bins = np.unique(bins, return_inverse=True)
+        area = int(bins.max()) + 1
+    nearest = np.full(area, np.inf)
     np.minimum.at(nearest, bins, depth)
     keep = depth <= nearest[bins] + np.maximum(.05, nearest[bins] * .01)
     if image.ndim == 3 and image.shape[2] == 4:

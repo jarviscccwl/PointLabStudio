@@ -6,6 +6,7 @@ from typing import Tuple
 
 import numpy as np
 
+from core.algorithms.neighborhood import pca_blocks, query_workers
 from core.cancellation import CancelCb, check_cancel
 from core.progress import ProgressCb
 
@@ -14,8 +15,9 @@ def apply_transform(xyz: np.ndarray, transform: np.ndarray) -> np.ndarray:
     """应用 4x4 变换到 (N,3) 点。"""
     xyz = np.asarray(xyz, dtype=np.float32)
     t = np.asarray(transform, dtype=np.float64)
-    out = xyz @ t[:3, :3].T.astype(np.float32) + t[:3, 3].astype(np.float32)
-    return out.astype(np.float32)
+    out = xyz @ t[:3, :3].T.astype(np.float32)
+    out += t[:3, 3].astype(np.float32)
+    return out
 
 
 def _umeyama(src: np.ndarray, dst: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -67,7 +69,7 @@ def icp(source: np.ndarray, target: np.ndarray, max_iterations: int = 30,
     for it in range(max_iterations):
         check_cancel(cancel)
         moved = apply_transform(src, transform).astype(np.float64)
-        dist, idx = tree.query(moved, workers=-1)
+        dist, idx = tree.query(moved, workers=query_workers(len(moved)))
         keep = np.ones(len(dist), dtype=bool)
         if trim_ratio < 1.0:
             threshold = float(np.quantile(dist, trim_ratio))
@@ -89,7 +91,7 @@ def icp(source: np.ndarray, target: np.ndarray, max_iterations: int = 30,
                 and np.linalg.norm(rotation - np.eye(3)) < tolerance and it > 3):
             break
 
-    dist, _ = tree.query(apply_transform(src, transform), workers=-1)
+    dist, _ = tree.query(apply_transform(src, transform), workers=query_workers(len(src)))
     keep = dist <= np.quantile(dist, trim_ratio) if trim_ratio < 1.0 else np.ones(len(dist), bool)
     rmse = float(np.sqrt(np.mean(dist[keep] ** 2)))
     return transform, rmse
@@ -98,29 +100,15 @@ def icp(source: np.ndarray, target: np.ndarray, max_iterations: int = 30,
 def estimate_normals(xyz: np.ndarray, k: int = 20,
                      progress: ProgressCb = None, cancel: CancelCb = None) -> np.ndarray:
     """用 k 近邻 PCA 估计法线，按“背离点云质心”统一朝向（适合单视角扫描）。"""
-    from scipy.spatial import cKDTree
-
     xyz = np.asarray(xyz, dtype=np.float64)
     if len(xyz) < 3:
         raise ValueError("点云点数太少，无法估计法线")
-    k = int(min(max(3, k), len(xyz)))
-    tree = cKDTree(xyz)
     normals = np.empty_like(xyz, dtype=np.float32)
     center = xyz.mean(axis=0)
-    for start in range(0, len(xyz), 20_000):
-        check_cancel(cancel)
-        points = xyz[start:start + 20_000]
-        _, idx = tree.query(points, k=k, workers=-1)
-        neighbors = xyz[idx]
-        centered = neighbors - neighbors.mean(axis=1, keepdims=True)
-        cov = np.einsum("nki,nkj->nij", centered, centered) / k
-        _, vectors = np.linalg.eigh(cov)
-        normal = vectors[:, :, 0]
-        flip = np.einsum("ij,ij->i", normal, points - center) < 0
+    for region, _, normal, *_ in pca_blocks(xyz, k, progress=progress, cancel=cancel):
+        flip = np.einsum("ij,ij->i", normal, xyz[region] - center) < 0
         normal[flip] *= -1.0
-        normals[start:start + len(points)] = normal
-        if progress is not None:
-            progress((start + len(points)) / len(xyz))
+        normals[region] = normal
     return normals
 
 
@@ -170,7 +158,7 @@ def icp_point_to_plane(source: np.ndarray, target: np.ndarray,
     for it in range(max_iterations):
         check_cancel(cancel)
         moved = apply_transform(src, transform).astype(np.float64)
-        dist, idx = tree.query(moved, workers=-1)
+        dist, idx = tree.query(moved, workers=query_workers(len(moved)))
         keep = dist <= max_corr_distance
         if trim_ratio < 1.0:
             keep &= dist <= float(np.quantile(dist[keep], trim_ratio)) if keep.any() else keep
@@ -210,7 +198,7 @@ def icp_point_to_plane(source: np.ndarray, target: np.ndarray,
         if np.linalg.norm(delta[:3]) < tolerance * 10 and np.linalg.norm(delta[3:]) < tolerance:
             break
     moved = apply_transform(src, transform).astype(np.float64)
-    dist, idx = tree.query(moved, workers=-1)
+    dist, idx = tree.query(moved, workers=query_workers(len(moved)))
     keep = dist <= max_corr_distance
     if trim_ratio < 1.0 and keep.any():
         keep &= dist <= np.quantile(dist[keep], trim_ratio)

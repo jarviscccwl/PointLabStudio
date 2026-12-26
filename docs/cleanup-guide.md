@@ -7,8 +7,10 @@
 | 源码、入口与资源 | `apps/`、`core/`、`ui/`、`resources/`、`run.py`、`start.bat` |
 | 开发、测试与构建 | `.venv/`、`pyproject.toml`、`requirements*.txt`、`tests/`、`packaging/` |
 | 版本与文档 | `.git/`、`.github/`、`README.md`、`docs/` |
-| 安装包和校验文件 | `dist/` 中的 EXE、DMG、DEB 和 `SHA256SUMS.txt` |
+| 安装包和校验文件 | `dist/v3.1.2/` 中的 Windows、Ubuntu 安装包和 `SHA256SUMS.txt` |
 | 本地归档和签名文件 | `PointLabStudio-Releases/`、`PointLabStudio-Signing/` |
+
+整理旧包时，先核对同版校验清单，并确认新版已能安装和启动。保留 `dist/.PointLabStudio/` 中的本地设置。
 
 工作区 `*.pls`、同名 `*.assets/` 目录、源数据、标定文件及导出结果属于用户文件。移动工作区时保留它们的相对位置。
 

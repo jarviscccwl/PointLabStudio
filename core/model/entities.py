@@ -19,6 +19,7 @@ TIER_M = "M"  # 100 万 ~ 1 亿
 TIER_L = "L"  # >= 1 亿
 
 COLOR_MODES = ["height", "intensity", "rgb", "label", "field", "none"]
+DEFAULT_POINT_SIZE = 0.5
 
 
 def identity4() -> np.ndarray:
@@ -69,7 +70,7 @@ class CloudEntity(_BoundsMixin):
     color_field: str = ""                            # mode="field" 时着色的标量场名
     color_range: Optional[tuple] = None              # (vmin, vmax) 手动颜色范围；None=2–98 百分位
     dim_hint: Optional[int] = None                   # 原始数据维度（.bin 识别结果等）
-    point_size: float = 2.0
+    point_size: float = DEFAULT_POINT_SIZE
     visible: bool = True
     transform: np.ndarray = field(default_factory=identity4)
     tier: str = TIER_S                               # Auto-Ingest 层级

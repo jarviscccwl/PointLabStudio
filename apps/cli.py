@@ -51,12 +51,13 @@ def write_cloud(path: str, entity) -> None:
 
 
 def _progress_printer(label: str):
-    last = {"pct": -10}
+    last = -10
 
     def report(fraction: float):
+        nonlocal last
         pct = int(fraction * 100)
-        if pct >= last["pct"] + 10 or pct == 100:
-            last["pct"] = pct
+        if pct >= last + 10 or (pct == 100 and last != 100):
+            last = pct
             print(f"  {label} {pct}%", file=sys.stderr)
 
     return report

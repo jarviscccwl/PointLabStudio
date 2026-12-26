@@ -3,7 +3,9 @@
 
 numpy==2.5.4
 scipy==1.18.1
-open3d==0.20.0
+# The desktop uses Open3D's CPU geometry and I/O API. Rendering uses wgpu.
+open3d==0.20.0; sys_platform != "linux" or platform_machine != "x86_64"
+open3d-cpu==0.20.0; sys_platform == "linux" and platform_machine == "x86_64"
 # Qt 6.8+ ARM64 wheels require glibc 2.39 (Ubuntu 24.04).
 # Keep Linux packages compatible with Ubuntu 22.04 on both architectures.
 PySide6==6.12.0; sys_platform != "linux"

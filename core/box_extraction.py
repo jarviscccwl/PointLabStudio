@@ -81,7 +81,7 @@ def extract_track(source, stream_id, observations, target, name, *, token=None,
                 raise ValueError(f"原始帧 {index + 1} 没有可提取的点云。")
             cloud = extract_box(frame.value, observation.box, name=name, cancel=cancel)
             if cloud is not None:
-                export_entity(cloud, str(staging / path.name))
+                export_entity(cloud, str(staging / path.name), cancel=cancel)
                 output.append(path)
             elif path.exists():
                 raise ValueError(f"原始帧 {index + 1} 是空框，但已有同名文件 {path.name}。"

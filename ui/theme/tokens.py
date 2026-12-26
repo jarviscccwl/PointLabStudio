@@ -1,40 +1,38 @@
-"""Design Tokens：Apple / Google 风格配色、字体、圆角、间距（方案 §5）。
-
-深色为默认主题；浅色可选。视口背景用渐变（径向微光，类 Apple 3D 展示风格）。
-"""
+"""Shared colors and spacing for the desktop workspace."""
 
 from __future__ import annotations
 
-# 字体：Inter（风格接近 SF Pro，开源可分发）；中文回退微软雅黑/PingFang SC
 FONTS = {
     "ui": '"Inter", "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans"',
     "mono": '"JetBrains Mono", "Cascadia Code", "Consolas"',
 }
 
-RADII = {"control": 6, "input": 8, "card": 12, "dialog": 16}
+RADII = {"control": 8, "input": 9, "card": 14, "dialog": 16}
 SPACING = {"xs": 4, "s": 8, "m": 12, "l": 16, "xl": 24, "xxl": 32}
 
 DARK = {
     "name": "dark",
-    "bg": "#0D0D0F",
-    "panel": "#1C1C1E",
-    "panel2": "#2C2C2E",
-    "panel3": "#3A3A3C",
+    "bg": "#0B111C",
+    "panel": "#131D2C",
+    "panel2": "#1D2A3C",
+    "panel3": "#2A3B52",
     "border": "rgba(255, 255, 255, 0.08)",
     "border_strong": "rgba(255, 255, 255, 0.16)",
-    "text": "#F5F5F7",
-    "text2": "#AFB2BA",
-    "text3": "#9296A1",
-    "accent": "#0A84FF",
-    "accent_hover": "#3395FF",
+    "text": "#EDF4FC",
+    "text2": "#B6C4D8",
+    "text3": "#93A5BE",
+    "link": "#69CDFF",
+    "accent": "#1472E8",
+    "accent_hover": "#2080F5",
     "accent_text": "#FFFFFF",
     "selection": "rgba(10, 132, 255, 0.35)",
     "success": "#30D158",
     "warning": "#FF9F0A",
     "danger": "#FF453A",
-    "viewport_top": "#101016",
-    "viewport_bottom": "#050507",
-    "pill_bg": "rgba(28, 28, 30, 0.90)",
+    "grid": "#45546A",
+    "viewport_top": "#101B2B",
+    "viewport_bottom": "#050B14",
+    "pill_bg": "rgba(18, 30, 46, 0.92)",
     "pill_border": "rgba(255, 255, 255, 0.14)",
     "pill_hover": "rgba(255, 255, 255, 0.10)",
     "disabled": "rgba(255, 255, 255, 0.35)",
@@ -42,24 +40,26 @@ DARK = {
 
 LIGHT = {
     "name": "light",
-    "bg": "#F5F5F7",
+    "bg": "#EEF3F9",
     "panel": "#FFFFFF",
-    "panel2": "#F2F2F7",
-    "panel3": "#E2E5EB",
-    "border": "#C8CDD5",
-    "border_strong": "#959DA9",
-    "text": "#1D1D1F",
-    "text2": "#454B56",
-    "text3": "#59616D",
-    "accent": "#005FCC",
+    "panel2": "#F3F7FB",
+    "panel3": "#E5EEF8",
+    "border": "#D0DCEB",
+    "border_strong": "#94A9C1",
+    "text": "#14263D",
+    "text2": "#415874",
+    "text3": "#516885",
+    "accent": "#1260CD",
+    "link": "#005EB8",
     "accent_hover": "#0054B5",
     "accent_text": "#FFFFFF",
     "selection": "#DFEBFC",
     "success": "#21743A",
     "warning": "#965000",
     "danger": "#C52D25",
-    "viewport_top": "#EDEDF0",
-    "viewport_bottom": "#D8D8DD",
+    "grid": "#B8C8D9",
+    "viewport_top": "#F5F9FF",
+    "viewport_bottom": "#D9E6F3",
     "pill_bg": "rgba(255, 255, 255, 0.92)",
     "pill_border": "rgba(0, 0, 0, 0.10)",
     "pill_hover": "rgba(0, 0, 0, 0.06)",

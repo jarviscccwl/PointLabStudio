@@ -112,7 +112,7 @@ class ProjectSessionMixin:
         manual_calibration = (browser is not None and browser.calibration is not None
                               and browser.camera.currentData() is None)
         if (not self._project_path and not self.meshes and not annotations and not manual_calibration
-                and all(e.path for e in self.entities)):
+                and all(e.path or e in getattr(self, "_demo_entities", ()) for e in self.entities)):
             return False
         return self._project_signature() != self._project_baseline
 

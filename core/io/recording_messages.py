@@ -199,6 +199,21 @@ def pointcloud2_to_cloud(msg, name="PointCloud2"):
 
 
 def _display_depth(array):
+    if array.dtype == np.uint16 and array.size >= 65536:
+        # Quantiles over the 16-bit histogram avoid sorting a megapixel frame.
+        histogram = np.bincount(array.ravel())
+        histogram[0] = 0
+        cdf = histogram.cumsum()
+        if not cdf[-1]:
+            return np.zeros(array.shape, np.uint8)
+        ranks = (cdf[-1] - 1) * np.array([.01, .99])
+        left = np.searchsorted(cdf, np.floor(ranks), side="right")
+        right = np.searchsorted(cdf, np.ceil(ranks), side="right")
+        low, high = left + (right - left) * (ranks % 1)
+        if high <= low:
+            return (array > 0).astype(np.uint8) * 255
+        lut = np.clip((np.arange(len(cdf)) - low) * 255 / (high - low), 0, 255)
+        return lut.astype(np.uint8)[array]
     finite = np.isfinite(array) & (array > 0)
     result = np.zeros(array.shape, dtype=np.uint8)
     if finite.any():

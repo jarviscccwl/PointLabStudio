@@ -39,6 +39,8 @@ def stream_combo():
 
 
 class RecordingChromeMixin:
+    _transport_padding = 6
+
     def _build_chrome(self, theme, viewport_factory):
         self.setObjectName("recordingBrowser")
         self.setAttribute(Qt.WA_StyledBackground)
@@ -142,7 +144,10 @@ class RecordingChromeMixin:
         self.sync_hint.setWordWrap(True)
         self.sync_hint.setObjectName("dim")
         settings.addWidget(self.sync_hint, 3, 0, 1, 3)
-        settings.setRowStretch(4, 1)
+        self.sync_diagnostics = tool_button("时间匹配诊断…", "查看区间匹配率、各帧时差和建议偏移")
+        self.sync_diagnostics.clicked.connect(self.diagnose_timing)
+        settings.addWidget(self.sync_diagnostics, 4, 0, 1, 3, Qt.AlignLeft)
+        settings.setRowStretch(5, 1)
         settings.setColumnStretch(1, 1)
         self.calibration_panel = CalibrationPanel()
         for name in ("camera", "calibration_button", "undistort", "overlay", "calibration_label"):
@@ -190,7 +195,7 @@ class RecordingChromeMixin:
         self.transport.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self._compact_controls = False
         bottom = QVBoxLayout(self.transport)
-        bottom.setContentsMargins(10, 8, 10, 7)
+        bottom.setContentsMargins(10, self._transport_padding, 10, self._transport_padding)
         bottom.setSpacing(5)
         self.slider = FrameRangeSlider(Qt.Horizontal)
         self.slider.setTracking(False)
@@ -295,11 +300,16 @@ class RecordingChromeMixin:
         needed = navigation.minimumSize().width()
         if wrapped:
             needed += actions.minimumSizeHint().width() + navigation.spacing()
-        narrow = self.transport.layout().contentsRect().width() < needed
+        available = self.layout().contentsRect().width()
+        for margin in (self.transport.contentsMargins(), self.transport.layout().contentsMargins()):
+            available -= margin.left() + margin.right()
+        narrow = available < needed
         if narrow != wrapped:
             source, target = (navigation, information) if narrow else (information, navigation)
             source.removeWidget(actions)
             target.addWidget(actions)
+            self.transport.layout().activate()
+            self.layout().activate()
 
     def _update_range_row(self):
         active = not self.range_button.isHidden() and self.range_button.isChecked()
@@ -328,7 +338,8 @@ class RecordingChromeMixin:
         self._secondary_label.setVisible(not compact)
         toolbar.activate()
         bottom = self.transport.layout()
-        bottom.setContentsMargins(10, 4 if compact else 8, 10, 4 if compact else 7)
+        padding = 4 if compact else self._transport_padding
+        bottom.setContentsMargins(10, padding, 10, padding)
         bottom.setSpacing(3 if compact else 5)
         self._update_range_row()
         bottom.activate()
@@ -346,7 +357,8 @@ class RecordingChromeMixin:
             elif not item.isEmpty():
                 heights.append(item.minimumSize().height())
         frame = self.transport.contentsMargins()
-        normal_transport = sum(heights) + 15 + max(0, len(heights) - 1) * 5 + frame.top() + frame.bottom()
+        normal_transport = (sum(heights) + 2*self._transport_padding + max(0, len(heights)-1)*5
+                            + frame.top() + frame.bottom())
         toolbar = self.toolbar.layout()
         margins = toolbar.contentsMargins()
         frame = self.toolbar.contentsMargins()

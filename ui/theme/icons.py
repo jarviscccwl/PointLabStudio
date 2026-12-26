@@ -23,6 +23,14 @@ _TEMPLATE = (
 )
 
 ICON_BODIES = {
+    "search": '<circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6"/>',
+    "focus": '<path d="M3 9V4h6m6 0h6v5M3 15v5h6m6 0h6v-5"/>',
+    "restore": '<path d="M9 3v6H3m18 0h-6V3M3 15h6v6m6 0v-6h6"/>',
+    "terrain": '<path d="M2 19 9 6l4 7 3-5 6 11ZM6.8 10.2l2.3 1.7 2.1-1.7"/>',
+    "sample": '<path d="m12 2 9 5v10l-9 5-9-5V7Zm0 10L3 7m9 5 9-5m-9 5v10"/>',
+    "layers": '<path d="m12 3 10 5-10 5L2 8Z M2 12l10 5 10-5 M2 16l10 5 10-5"/>',
+    "camera": '<rect x="2" y="6" width="20" height="15" rx="3"/><path d="m8 6 1.5-3h5L16 6"/><circle cx="12" cy="13" r="4"/>',
+    "map": '<path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3ZM9 3v15M15 6v15"/>',
     "cloud": '<circle cx="6" cy="7" r="1.5"/><circle cx="16" cy="5" r="1.5"/>'
              '<circle cx="12" cy="12" r="1.5"/><circle cx="5" cy="17" r="1.5"/>'
              '<circle cx="19" cy="15" r="1.5"/><circle cx="13" cy="20" r="1.5"/>',
@@ -32,6 +40,7 @@ ICON_BODIES = {
     "skip-forward": '<path d="M19 5v14M5 5l10 7-10 7Z"/>',
     "columns": '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>',
     # 文件/工程
+    "file": '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8ZM14 2v6h6M8 13h8M8 17h6"/>',
     "folder": '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
     "folder-plus": '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'
                    '<path d="M12 11v6M9 14h6"/>',

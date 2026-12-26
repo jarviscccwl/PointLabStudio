@@ -108,6 +108,16 @@ class ProjectSessionTests(unittest.TestCase):
         self.assertIsNone(self.window._project_path)
         self.assertNotIn("*", self.window.windowTitle())
 
+    def test_bad_recent_list_never_prevents_startup_or_splits_path_into_characters(self):
+        from core.settings import Settings
+
+        for value in (123, "路径.pls", {"path": "错误.pls"}, None):
+            config = Settings.from_dict({"theme": "light", "recent_files": value})
+            self.assertEqual(config.theme, "light")
+            self.assertEqual(config.recent_files, [])
+        config = Settings.from_dict({"recent_files": ["", 1, None, "bad\x00path", "工作.pls"]})
+        self.assertEqual(config.recent_files, ["工作.pls"])
+
     def test_first_workspace_manual_calibration_is_protected_and_small_edits_are_dirty(self):
         from core.calibration import CameraCalibration, calibration_to_dict
         window = self.window

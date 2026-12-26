@@ -1,15 +1,4 @@
-"""主窗口：原创 Studio 布局。
-
-结构：
-  顶栏：品牌 + 打开/处理/工程/视图 + 撤销重做 + 视图控件（颜色/点大小/测量/选择/裁剪/重置/主题）
-  ├─ 左侧「场景」卡片列表（勾选框切换显示、双击聚焦）
-  ├─ 中央 3D 视口（细线坐标轴 + 地面网格 + 裁剪范围线框 + 测量/选点浮层）
-  └─ 右侧「数据概览」（点数/空间范围/属性/场景统计/来源）
-  底部状态栏（点数/任务进度/内存/FPS + 日志开关），日志为可收起抽屉
-
-加载流程：文件夹后台扫描；当前帧优先、相邻帧预取，最近帧按内存预算缓存。
-单帧读取始终在后台执行，大文件先预览，超过内存阈值时使用采样。
-"""
+"""PointLab Studio 主窗口，协调场景、录包与工作区。"""
 
 from __future__ import annotations
 
@@ -20,7 +9,7 @@ import tempfile
 import time
 from uuid import uuid4
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from weakref import WeakKeyDictionary, WeakSet
 
 import numpy as np
@@ -28,7 +17,7 @@ from PySide6.QtCore import QEventLoop, QSignalBlocker, QSize, Qt, QThread, QTime
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMenu,
-    QMessageBox, QPlainTextEdit, QScrollArea, QSlider, QSplitter, QToolButton,
+    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSlider, QSplitter, QToolButton,
     QStackedWidget, QVBoxLayout, QWidget,
 )
 
@@ -40,7 +29,7 @@ from core.plugin import load_plugins
 from core.settings import load_settings, save_settings
 from ui.project_session import ProjectSessionMixin
 from ui.recording_session import RecordingSessionMixin, discovery_label
-from core.io.recording import discover_source_inventory, is_data_source
+from core.io.recording import discover_source_inventory, is_capture, is_data_source
 from core.cancellation import OperationCancelled
 from core.commands import Command, History
 from core.commands.spec import get_spec
@@ -48,14 +37,17 @@ from core.commands.builtin import run_command
 from core.geometry import mesh as mesh_ops
 from core.io.auto_ingest import plan_ingest, tier_by_points
 from core.io.measurements import write_measurements_csv
+from core.io.output import atomic_output
 from core.io.readers import ReadOptions, read_cloud, read_stream_bin
 from core.io.scanner import natural_key
 from core.io.source_ops import move_sources, relocate_path, rename_source
-from core.model.entities import COLOR_MODES, CloudEntity, MeshEntity, ScalarField
+from core.model.entities import COLOR_MODES, DEFAULT_POINT_SIZE, CloudEntity, MeshEntity, ScalarField
 from core.pipeline import run_pipeline
 from ui.theme import build_stylesheet
 from ui.theme.icons import make_icon
 from ui.viewport import PointCloudViewport
+from ui.viewport.view_strip import DIRECTIONS
+from ui.widgets.welcome import GuideDialog, WelcomePage
 from ui.widgets import OverviewPanel, ScenePanel
 from ui.widgets.clip_popup import ClipPopup
 from ui.widgets.responsive_header import ResponsiveHeader
@@ -68,25 +60,6 @@ from ui.widgets.recording_browser import RecordingBrowser
 from ui.widgets.smooth_progress import SmoothProgressDialog
 
 COLOR_SHORTCUT_MODES = tuple(COLOR_MODES)
-
-HELP_TEXT = """快捷键：
-  ←/↑  上一个点云        →/↓  下一个点云
-  R    重置视角          H    显示本帮助
-  C    循环颜色模式      B    开关裁剪范围
-  1 高度 · 2 强度 · 3 RGB · 4 标签 · 5 标量场 · 6 单色（视口或场景获得焦点时）
-  Space 场景中显示/隐藏当前选中点云；采集包点云/图像预览中播放/暂停
-  Home/End 采集包点云/图像预览中暂停并跳到首帧/末帧
-  +/=  增大点大小        -/_  减小点大小
-  W/S  上/下平移相机     A/D  左/右平移相机
-  Q/E  后退/前进平移相机
-测量：顶栏「测量」→ 点两个点测距；Esc 退出
-选点：顶栏「选点」→ 单击查看坐标与属性；Esc 退出
-文件：Ctrl+O 打开文件 · Ctrl+Shift+O 文件夹 · Ctrl+P 打开工作区 · Ctrl+S 保存工作区 · Ctrl+E 导出点云 · Ctrl+L 日志
-采集包：打开文件或文件夹 → 查看内容概览 → 选择数据流浏览；支持 PCAP / MCAP / BAG
-鼠标：左键拖拽旋转 · 右键/中键拖拽平移 · Alt + 拖拽/滚轮以 20% 速度微调相机
-视角：自由视角绕中心旋转、滚轮缩放；固定视角锁定当前高度、原地水平转向、滚轮沿 XY 平面平滑前后移动
-裁剪：按包围盒后关闭面板，拖动橙色框面中央的圆点调整边界；Esc 取消本次拖动
-"""
 
 
 class LoadThread(QThread):
@@ -191,7 +164,7 @@ class TrashRecord:
 
 
 class FilterThread(QThread):
-    """后台滤波线程：worker(progress, cancel) → 新的 CloudEntity。"""
+    """后台处理和导出共用的可取消任务。"""
 
     progress = Signal(float)
     done = Signal(object)
@@ -260,7 +233,9 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
             theme = self.settings.theme
         self.theme = theme
         self._logger = get_logger("ui")
-        QApplication.instance().setStyleSheet(build_stylesheet(theme))
+        style = build_stylesheet(theme)
+        if QApplication.instance().styleSheet() != style:
+            QApplication.instance().setStyleSheet(style)
         self.entities: list = []
         self.meshes: list[MeshEntity] = []
         self.options = ReadOptions()
@@ -289,7 +264,10 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self._sync_guard = False
         self._selection: list = []  # [(entity, indices), ...] 框选/套索结果
         self._scene_box_tool = None
+        self._guide = None
         self._icon_buttons = []
+        self.recent_tools = []
+        self._demo_entities = WeakSet()
 
         self._build_ui()
         self._build_shortcuts()
@@ -324,6 +302,11 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self.scene_panel = ScenePanel()
         self.scene_panel.set_theme(self.theme)
         self.scene_panel.setMinimumWidth(250)
+        self.scene_panel.recent_requested.connect(self._open_recent)
+        self.scene_panel.camera_requested.connect(self._start_lidar_import)
+        self.scene_panel.guide_requested.connect(lambda: self._show_guide(0))
+        self.scene_panel.finder_requested.connect(self._find_tool)
+        self.scene_panel.set_recent(self.settings.recent_files)
 
         self.overview = OverviewPanel()
         self.overview_scroll = QScrollArea()
@@ -344,6 +327,14 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         # One global box tool serves scenes and recordings. Standalone browsers
         # retain their own entry for embedding outside MainWindow.
         self.recording_browser.tracking_button.hide()
+        self.recording_browser.more_button.menu().addAction("当前点云坐标系与变换…", self._open_transform_dialog)
+        fusion = self.recording_browser.calibration_panel.more_button.menu()
+        fusion.addSeparator()
+        fusion.addActions(self.calibration_actions)
+        self.welcome = WelcomePage()
+        self.welcome.open_file.clicked.connect(self.scene_panel.open_requested)
+        self.welcome.open_folder.clicked.connect(self.scene_panel.open_folder_requested)
+        self.frame_browser.layout().addWidget(self.welcome, 1)
         self.content_stack = QStackedWidget()
         self.content_stack.addWidget(self.frame_browser)
         self.content_stack.addWidget(self.recording_browser)
@@ -352,7 +343,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         panes.setStretchFactor(0, 0)
         panes.setStretchFactor(1, 1)
         panes.setStretchFactor(2, 0)
-        panes.setSizes([320, 760, 292])
+        panes.setSizes([276, 790, 274])
         body.addWidget(panes)
         root.addWidget(body_host, 1)
 
@@ -376,17 +367,24 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self._apply_icons()
 
     def _build_header(self) -> QWidget:
-        header = ResponsiveHeader()
+        header = self.header = ResponsiveHeader()
         lay = header.row
 
         logo = QLabel()
         logo.setObjectName("appLogo")
-        logo.setPixmap(self.windowIcon().pixmap(QSize(22, 22), self.devicePixelRatioF()))
+        logo.setPixmap(self.windowIcon().pixmap(QSize(26, 26), self.devicePixelRatioF()))
         title = QLabel("PointLab Studio")
         title.setObjectName("appTitle")
         lay.addWidget(logo)
         lay.addWidget(title)
         lay.addStretch(1)
+        self.btn_search = QToolButton()
+        self.btn_search.setObjectName("toolSearchButton")
+        self.btn_search.setToolTip("查找工具或指南（Ctrl+K）")
+        self.btn_search.setAccessibleName("查找工具")
+        self.btn_search.clicked.connect(self._find_tool)
+        self._register_icon(self.btn_search, "search")
+        lay.addWidget(self.btn_search)
 
         self.btn_open = QToolButton()
         self.btn_open.setObjectName("headerBtn")
@@ -394,7 +392,8 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         open_menu = QMenu(self.btn_open)
         open_menu.addAction("打开文件…", self._open_files_dialog)
         open_menu.addAction("打开文件夹…", self._open_folder_dialog)
-        open_menu.addAction("打开采集包 (PCAP / MCAP / BAG)…", self._start_lidar_import)
+        open_menu.addAction("打开采集包或相机视频…", self._start_lidar_import)
+        self.act_demo = open_menu.addAction("体验两期地形", self._show_demo)
         self._recent_menu = open_menu.addMenu("最近文件")
         self._rebuild_recent_menu()
         self.btn_open.setMenu(open_menu)
@@ -428,37 +427,44 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self.btn_process.setObjectName("headerBtn")
         self.btn_process.setText("处理")
         process_menu = QMenu(self.btn_process)
-        process_menu.addAction("体素降采样…", self._process_voxel)
-        process_menu.addAction("随机采样…", self._process_random)
+        process_menu.addAction("坐标系与变换…", self._open_transform_dialog)
+        filters = process_menu.addMenu("采样与降噪")
+        filters.addAction("体素降采样…", self._process_voxel)
+        filters.addAction("随机采样…", self._process_random)
+        filters.addSeparator()
+        filters.addAction("统计滤波 (SOR)…", self._process_sor)
+        filters.addAction("半径滤波 (ROR)…", self._process_ror)
+        filters.addAction("双边平滑…", lambda: self._run_spec("bilateral"))
+        segment = process_menu.addMenu("裁切与分割")
+        segment.addAction("盒裁切…", self._process_crop)
+        segment.addAction("平面分割…", self._process_plane)
+        ground = segment.addMenu("地面提取")
+        ground.addAction("水平面 RANSAC…", self._process_ground)
+        ground.addAction("渐进形态滤波 PMF…", lambda: self._run_spec("pmf"))
+        segment.addAction("DBSCAN 聚类…", self._process_dbscan)
+        registration_menu = process_menu.addMenu("点云配准")
+        registration_menu.addAction("全局配准（FPFH + RANSAC）…", self._process_global_registration)
+        registration_menu.addAction("ICP 配准（点到点）…", self._process_icp)
+        registration_menu.addAction("ICP 精配准（点到面）…", self._process_icp_plane)
+        geometry = process_menu.addMenu("几何分析与重建")
+        geometry.addAction("估计法线…", self._process_normals)
+        geometry.addAction("局部几何特征…", lambda: self._run_spec("features"))
+        geometry.addAction("到参考点云距离 (C2C)…", self._process_c2c)
+        geometry.addAction("到网格距离 (C2M)…", self._process_c2m)
+        geometry.addAction("Poisson 网格重建…", self._process_mesh)
         process_menu.addSeparator()
-        process_menu.addAction("统计滤波 (SOR)…", self._process_sor)
-        process_menu.addAction("半径滤波 (ROR)…", self._process_ror)
-        process_menu.addSeparator()
-        process_menu.addAction("盒裁切…", self._process_crop)
-        process_menu.addSeparator()
-        process_menu.addAction("平面分割…", self._process_plane)
-        process_menu.addAction("地面提取…", self._process_ground)
-        process_menu.addAction("DBSCAN 聚类…", self._process_dbscan)
-        process_menu.addSeparator()
-        self.act_extract_selection = process_menu.addAction(
-            "提取选中点…", self._extract_selection)
-        self.act_delete_selection = process_menu.addAction(
-            "删除选中点…", self._delete_selection)
+        self.act_lasso = process_menu.addAction("套索选点")
+        self.act_lasso.setCheckable(True)
+        self.act_lasso.triggered.connect(lambda checked: self._set_tool("lasso" if checked else None))
+        self.act_extract_selection = process_menu.addAction("提取选中点为新点云", self._extract_selection)
+        self.act_delete_selection = process_menu.addAction("剔除选中点并新建点云", self._delete_selection)
         self.act_extract_selection.setEnabled(False)
         self.act_delete_selection.setEnabled(False)
         process_menu.addSeparator()
-        process_menu.addAction("导出测量 CSV…", self._export_measurements)
-        process_menu.addAction("清除测量", self._clear_measurement)
+        measure = process_menu.addMenu("测量记录")
+        measure.addAction("导出测量 CSV…", self._export_measurements)
+        measure.addAction("清除测量", self._clear_measurement)
         process_menu.addSeparator()
-        process_menu.addAction("ICP 配准（点到点）…", self._process_icp)
-        process_menu.addAction("ICP 精配准（点到面）…", self._process_icp_plane)
-        process_menu.addAction("全局配准（FPFH + RANSAC）…", self._process_global_registration)
-        process_menu.addAction("变换矩阵…", self._open_transform_dialog)
-        process_menu.addSeparator()
-        process_menu.addAction("估计法线…", self._process_normals)
-        process_menu.addAction("到参考点云距离 (C2C)…", self._process_c2c)
-        process_menu.addAction("到网格距离 (C2M)…", self._process_c2m)
-        process_menu.addAction("Poisson 网格重建…", self._process_mesh)
         self._plugin_menu = process_menu.addMenu("插件")
         self._plugin_menu.setEnabled(False)
         process_menu.addSeparator()
@@ -467,6 +473,31 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self.btn_process.setMenu(process_menu)
         self.btn_process.setPopupMode(QToolButton.InstantPopup)
         self._register_icon(self.btn_process, "sliders")
+
+        self.btn_analysis = QToolButton()
+        self.btn_analysis.setObjectName("headerBtn")
+        self.btn_analysis.setText("分析")
+        self.btn_analysis.setToolTip("相机标定、建图与地形分析")
+        analysis = QMenu(self.btn_analysis)
+        self.calibration_actions = (
+            analysis.addAction("棋盘格内参标定…", lambda: self._calibrate(False)),
+            analysis.addAction("3D → 2D 外参标定…", lambda: self._calibrate(True)),
+        )
+        stereo = analysis.addMenu("双目相机")
+        stereo.addAction("双目标定…", self._stereo_calibrate)
+        stereo.addAction("双目图像转点云…", lambda: self._stereo_depth())
+        self.act_sync = analysis.addAction("时间匹配诊断…", lambda: self.recording_browser.diagnose_timing())
+        analysis.aboutToShow.connect(self._sync_analysis_actions)
+        analysis.addSeparator()
+        analysis.addAction("多帧建图…", self._build_map)
+        analysis.addSeparator()
+        analysis.addAction("高程与土方分析…", self._terrain)
+        analysis.addAction("沿线高程剖面…", self._profile)
+        analysis.addSeparator()
+        analysis.addAction("操作指南…", lambda: self._show_guide(GuideDialog.CALIBRATION_INDEX))
+        self.btn_analysis.setMenu(analysis)
+        self.btn_analysis.setPopupMode(QToolButton.InstantPopup)
+        self._register_icon(self.btn_analysis, "layers")
 
         self.btn_undo = QToolButton()
         self.btn_undo.setObjectName("headerBtn")
@@ -492,8 +523,8 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self.sld_size = QSlider(Qt.Horizontal)
         self.sld_size.setRange(1, 20)
         self.sld_size.setFixedWidth(80)
-        self.sld_size.setToolTip("点大小")
-        self.lbl_size = QLabel("2.0")
+        self.sld_size.setToolTip("点大小（+ / −）")
+        self.lbl_size = QLabel(f"{DEFAULT_POINT_SIZE:.1f}")
         self.lbl_size.setObjectName("metric")
         self.lbl_size.setMinimumWidth(30)
         self.lbl_size.setAlignment(Qt.AlignCenter)
@@ -548,11 +579,20 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self.btn_view.setText("视图")
         view_menu = QMenu(self.btn_view)
         view_menu.addAction("重置视角", self._reset_active_view)
+        view_menu.addAction("精确设置视角…", self._edit_camera)
+        self.act_snapshot = view_menu.addAction("导出点云视图 PNG…", self._export_view)
+        faces = view_menu.addMenu("标准视图")
+        for key, (caption, axis, *_) in DIRECTIONS.items():
+            faces.addAction(f"{caption}图   {axis}", lambda checked=False, k=key: self._standard_view(k))
+        view_menu.addSeparator()
         self.act_grid = view_menu.addAction("显示地面网格")
         self.act_grid.setCheckable(True)
-        self.act_grid.setChecked(True)
+        self.act_grid.setChecked(False)
         self.act_compare = view_menu.addAction("双窗格对比")
         self.act_compare.setCheckable(True)
+        self.act_focus = view_menu.addAction("专注视图    F11")
+        self.act_focus.setCheckable(True)
+        self.act_focus.toggled.connect(self._sync_workspace_panes)
         self.act_overview = view_menu.addAction("数据概览")
         self.act_overview.setCheckable(True)
         self.act_overview.setChecked(True)
@@ -568,8 +608,13 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         view_menu.addSeparator()
         view_menu.addAction("显示日志 (Ctrl+L)", lambda: self.btn_log.toggle())
         view_menu.addAction("切换主题", self._toggle_theme)
-        view_menu.addAction("快捷键帮助", self._show_shortcuts)
+        view_menu.addAction("功能指南    F1", lambda: self._show_guide(0))
+        view_menu.addAction("快捷键与鼠标    H", self._show_shortcuts)
         view_menu.addAction("关于 PointLab Studio", self._show_about)
+        # Keep the submenus alive when Qt 6.7 hands their actions to the tool finder.
+        self.tool_submenus = {menu.menuAction(): menu for menu in
+                              (filters, segment, ground, registration_menu, geometry, measure, stereo,
+                               faces, cmap_menu, self._recent_menu, self.mesh_menu, self._plugin_menu)}
         self.btn_view.setMenu(view_menu)
         self.btn_view.setPopupMode(QToolButton.InstantPopup)
         self._register_icon(self.btn_view, "eye")
@@ -585,8 +630,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
             sep.setObjectName("headerSep")
             return sep
 
-        # 视图控件聚合为一个胶囊容器（Ins 风格分组）
-        tool_group = QWidget()
+        tool_group = self.view_tools = QWidget()
         tool_group.setObjectName("toolGroup")
         tool_layout = QHBoxLayout(tool_group)
         tool_layout.setContentsMargins(5, 3, 5, 3)
@@ -599,6 +643,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         lay.addWidget(self.btn_open)
         lay.addWidget(self.btn_project)
         lay.addWidget(self.btn_process)
+        lay.addWidget(self.btn_analysis)
         lay.addWidget(self.btn_view)
         lay.addWidget(vsep())
         lay.addWidget(self.btn_undo)
@@ -628,6 +673,8 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
             actual = name
             if btn is self.btn_theme:
                 actual = "sun" if self.theme == "dark" else "moon"
+            elif name == "focus" and self.act_focus.isChecked():
+                actual = "restore"
             icon = make_icon(actual, color)
             if icon is not None:
                 btn.setIcon(icon)
@@ -645,17 +692,26 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self.status_points.setObjectName("metric")
         self.status_mode = ElidedLabel()
         self.status_mode.setObjectName("metric")
-        self.status_mode.setStyleSheet("")
         self.status_task = ElidedLabel()
         self.status_task.setObjectName("metric")
         self.status_mem = QLabel("0 MB")
         self.status_mem.setObjectName("metric")
-        self.status_fps = QLabel("— FPS")
+        self.status_fps = QLabel()
         self.status_fps.setObjectName("metric")
+        self.status_fps.setFixedWidth(64)
+        self.status_fps.setAlignment(Qt.AlignCenter)
+        self.status_fps.setToolTip("连续绘制时的视口帧率")
+        self._fps_timeout = QTimer(self, singleShot=True, interval=1000)
+        self._fps_timeout.timeout.connect(self.status_fps.clear)
 
         lay.addWidget(self.status_points)
         lay.addWidget(self.status_mode, 1)
         lay.addWidget(self.status_task, 1)
+        self.demo_analysis = QPushButton("对比两期高程")
+        self.demo_analysis.setObjectName("guideLink")
+        self.demo_analysis.clicked.connect(self._terrain)
+        self.demo_analysis.hide()
+        lay.addWidget(self.demo_analysis)
         self.btn_cancel_task = QToolButton()
         self.btn_cancel_task.setText("取消任务")
         self.btn_cancel_task.setToolTip("请求取消当前处理；部分算法需等待当前计算阶段结束")
@@ -665,6 +721,21 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         lay.addWidget(self.status_mem)
         lay.addWidget(self.status_fps)
 
+        self.btn_focus = QToolButton()
+        self.btn_focus.setObjectName("headerBtn")
+        self.btn_focus.setToolTip("专注视图（F11）")
+        self.btn_focus.setAccessibleName("专注视图")
+        self.btn_focus.clicked.connect(self.act_focus.trigger)
+        self._register_icon(self.btn_focus, "focus")
+        lay.addWidget(self.btn_focus)
+
+        guide = QToolButton()
+        guide.setObjectName("headerBtn")
+        guide.setToolTip("功能指南（F1）")
+        guide.setAccessibleName("功能指南")
+        guide.clicked.connect(lambda: self._show_guide(0))
+        self._register_icon(guide, "help")
+        lay.addWidget(guide)
         self.btn_log = QToolButton()
         self.btn_log.setObjectName("headerBtn")
         self.btn_log.setText("日志")
@@ -763,11 +834,16 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
 
     def _build_shortcuts(self):
         shortcuts = {
+            "F1": lambda: self._show_guide(0),
+            "H": self._show_shortcuts,
+            "F11": self.act_focus.trigger,
+            "Ctrl+K": self._find_tool,
             "Ctrl+O": self._open_files_dialog,
             "Ctrl+Shift+O": self._open_folder_dialog,
             "Ctrl+P": self._open_project_dialog,
             "Ctrl+S": self._save_project_dialog,
             "Ctrl+E": self._export_current_dialog,
+            "Ctrl+Shift+E": self._export_view,
             "Ctrl+L": lambda: self.btn_log.toggle(),
             "Ctrl+Z": self._undo,
             "Ctrl+Shift+Z": self._redo,
@@ -805,6 +881,8 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self.scene_panel.reload_requested.connect(self._reload_entity)
         self.scene_panel.open_requested.connect(self._open_files_dialog)
         self.scene_panel.open_folder_requested.connect(self._open_folder_dialog)
+        self.scene_panel.demo_requested.connect(self._show_demo)
+        self.scene_panel.project_requested.connect(self._open_project_dialog)
 
         # 顶栏视图控件
         self.cmb_color.currentIndexChanged.connect(self._on_header_color)
@@ -860,7 +938,6 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
             return
         if entity is not None:
             self._show_cloud_browser()
-        if entity is not None:
             for other in self.entities:
                 other.visible = other is entity or other.visibility_pinned
             if self._auto_mesh is not None:
@@ -906,8 +983,8 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self.sld_size.setEnabled(enabled)
         if entity is None:
             self.cmb_color.setCurrentIndex(0)
-            self.sld_size.setValue(4)
-            self.lbl_size.setText("2.0")
+            self.sld_size.setValue(round(DEFAULT_POINT_SIZE * 2))
+            self.lbl_size.setText(f"{DEFAULT_POINT_SIZE:.1f}")
         else:
             idx = self.cmb_color.findData(entity.color_mode)
             self.cmb_color.setCurrentIndex(max(0, idx))
@@ -1071,7 +1148,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self._update_history_buttons()
         apply(visible, visible)
 
-    # ---------------- P4：测量与选点 ----------------
+    # ---------------- 测量与选点 ----------------
     def _on_measure_toggled(self, checked: bool):
         if getattr(self, "_sync_guard", False):
             return
@@ -1117,39 +1194,29 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
             return
         if mode is not None and not any(
                 e.visible and e.xyz is not None and len(e.xyz) for e in self.entities):
-            self._sync_guard = True
-            for btn in (self.btn_measure, self.btn_select, self.btn_box_select):
-                btn.setChecked(False)
-            self._sync_guard = False
-            self.log("请先打开点云，再使用测量/选点工具")
+            self.viewport.set_interaction_mode(None)
+            self._on_mode_changed("")
             self._flash_status("请先打开点云")
             return
-        self._sync_guard = True
-        self.btn_measure.setChecked(mode == "measure")
-        self.btn_select.setChecked(mode == "select")
-        self.btn_box_select.setChecked(mode == "box")
-        self._sync_guard = False
-        if mode != "box":
-            self._clear_point_selection()
         self.viewport.set_interaction_mode(mode)
-        if mode == "measure":
-            self.log("测量模式：连续点击点云加点，Esc 清除")
-        elif mode == "select":
-            self.log("选点模式：单击一个点查看坐标与属性（Esc 退出）")
-        elif mode == "box":
-            self.log("框选模式：拖拽矩形选择点（Esc 退出）")
 
     def _escape_tools(self):
         if self.content_stack.currentWidget() is self.recording_browser:
             control = self.recording_browser.tracking
-            control.set_mode(None)
+            if control._armed is not None:
+                control.set_mode(None)
+            elif self.act_focus.isChecked():
+                self.act_focus.setChecked(False)
             return
         if self._scene_box_tool is not None and self._scene_box_tool.active:
             self._scene_box_tool.close()
             return
-        self.viewport.cancel_clip_drag()
-        if getattr(self.viewport, "_mode", None) is not None:
+        if self.viewport._clip_drag is not None:
+            self.viewport.cancel_clip_drag()
+        elif getattr(self.viewport, "_mode", None) is not None:
             self._set_tool(None)
+        elif self.act_focus.isChecked():
+            self.act_focus.setChecked(False)
 
     def _on_mode_changed(self, mode: str):
         if self._scene_box_tool is not None and self._scene_box_tool.active:
@@ -1158,91 +1225,64 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self.btn_measure.setChecked(mode == "measure")
         self.btn_select.setChecked(mode == "select")
         self.btn_box_select.setChecked(mode == "box")
+        self.act_lasso.setChecked(mode == "lasso")
         self._sync_guard = False
-        if mode != "box":
-            self._clear_point_selection()
-        self.status_mode.setText(self._mode_status_text())
+        if mode not in ("box", "lasso") and self._selection:
+            self._set_point_selection([])
+        else:
+            self.status_mode.setText(self._mode_status_text())
 
-    # ---------------- E18：框选 ----------------
     def _on_viewport_selection(self, selection):
         if self._scene_box_tool is not None and self._scene_box_tool.armed:
             self._scene_box_tool.initialize(selection)
             return
-        self._selection = list(selection or [])
-        total = int(sum(len(idx) for _, idx in self._selection))
-        if total:
-            self.status_mode.setText(
-                f"● 已选 {total:,} 点（{len(self._selection)} 片） · Esc 清除")
-        else:
-            self.status_mode.setText(self._mode_status_text())
-        for act in (getattr(self, "act_extract_selection", None),
-                    getattr(self, "act_delete_selection", None)):
-            if act is not None:
-                act.setEnabled(total > 0)
+        self._set_point_selection(selection)
+
+    def _set_point_selection(self, selection):
+        self._selection = selection
+        self.act_extract_selection.setEnabled(bool(selection))
+        self.act_delete_selection.setEnabled(bool(selection))
+        self.status_mode.setText(self._mode_status_text())
 
     def _clear_point_selection(self):
-        if getattr(self, "_selection", None):
-            self._selection = []
-        if hasattr(self, "viewport"):
-            self.viewport.clear_selection_runtime()
-        for act in (getattr(self, "act_extract_selection", None),
-                    getattr(self, "act_delete_selection", None)):
-            if act is not None:
-                act.setEnabled(False)
-
-    def _selection_snapshot(self):
-        selection = [s for s in getattr(self, "_selection", [])
-                     if s[1] is not None and len(s[1])]
-        if not selection:
-            self.log("还没有选中点：先用框选/套索工具选择，或按 Esc 退出当前工具")
-            self._flash_status("没有选中点")
-            return []
-        return selection
+        self.viewport.clear_selection_runtime()
+        self._set_point_selection([])
 
     def _extract_selection(self):
-        selection = self._selection_snapshot()
-        if not selection:
-            return
-        made = []
-        for source, indices in selection:
-            indices = np.asarray(indices)
-            xyz = np.asarray(source.xyz[indices], dtype=np.float32)
-            entity = self._make_result(source, f"框选 {len(indices):,} 点",
-                                       xyz, source.subset_fields(indices),
-                                       f"框选提取，来自 {source.name}")
-            self._add_entity(entity)
-            self._push_add_history(entity)
-            made.append(entity)
-        count = int(sum(len(i) for _, i in selection))
-        self.log(f"提取选中点：{count:,} 点 → {len(made)} 个新点云")
-        self._update_status()
-        self._clear_point_selection()
+        self._derive_selection(exclude=False)
 
     def _delete_selection(self):
-        selection = self._selection_snapshot()
-        if not selection:
+        self._derive_selection(exclude=True)
+
+    def _derive_selection(self, *, exclude: bool):
+        if not self._selection:
+            self._flash_status("请先框选或圈选点云")
             return
-        made = []
-        removed = 0
+        selection = self._selection
+        action = "剔除" if exclude else "提取"
+        results = []
         for source, indices in selection:
-            keep = np.ones(len(source.xyz), dtype=bool)
-            keep[np.asarray(indices)] = False
-            removed += int(len(indices))
-            if not keep.any():
-                self.log(f"{source.name} 的所有点都被选中，跳过删除（结果为空）")
-                continue
-            xyz = np.asarray(source.xyz[keep], dtype=np.float32)
-            entity = self._make_result(source, f"删除选中 {int((~keep).sum()):,} 点",
-                                       xyz, source.subset_fields(keep),
-                                       f"删除选中点，来自 {source.name}")
+            subset = indices
+            if exclude:
+                subset = np.ones(len(source.xyz), dtype=bool)
+                subset[indices] = False
+                if not subset.any():
+                    self.log(f"{source.name} 的所有点都已选中，无法生成剩余点云")
+                    continue
+            results.append(self._make_result(
+                source, f"{action} {len(indices):,} 点", np.asarray(source.xyz[subset], dtype=np.float32),
+                source.subset_fields(subset), f"{action}选中点，来自 {source.name}"))
+        if not results:
+            self._flash_status("剔除后没有剩余点，请缩小选区")
+            return
+        self._set_tool(None)
+        for entity in results:
             self._add_entity(entity)
             self._push_add_history(entity)
-            made.append(entity)
-        self.log(f"删除选中点：{removed:,} 点 → {len(made)} 个剩余点云")
+        self.log(f"{action}完成，已生成 {len(results)} 片点云")
         self._update_status()
-        self._clear_point_selection()
 
-    # ---------------- E19：测量扩展 ----------------
+    # ---------------- 测量记录 ----------------
     def _clear_measurement(self):
         self.viewport.clear_measurement()
         self.log("已清除测量折线")
@@ -1292,7 +1332,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         packages = [p for p in paths if os.path.isfile(p) and is_data_source(p)]
         if packages:
             paths = [p for p in paths if p not in packages]
-            prompt = any(os.path.splitext(p)[1].lower() in (".pcap", ".pcapng", ".mcap", ".bag", ".db3")
+            prompt = any(is_capture(p)
                          for p in packages)
             QTimer.singleShot(0, lambda: self._open_recording_sources(packages, prompt=prompt))
         if not paths:
@@ -1368,7 +1408,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
             self._register_files(result["files"])
             if result.get("data_sources"):
                 sources = result["data_sources"]
-                prompt = any(os.path.splitext(path)[1].lower() in (".pcap", ".pcapng", ".mcap", ".bag", ".db3")
+                prompt = any(is_capture(path)
                              or os.path.isfile(os.path.join(path, "metadata.yaml")) for path in sources)
                 self._open_recording_sources(sources, prompt=prompt, discovered=True)
 
@@ -1424,6 +1464,9 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         index = self.entities.index(current) if current in self.entities else -1
         self.frame_browser.set_current(current, index, len(self.entities))
         populated = bool(self.entities or self.meshes)
+        show_home = not populated and not self.frame_browser.compare.isChecked()
+        self.welcome.setVisible(show_home)
+        self.frame_browser.box_splitter.setVisible(not show_home)
         self.viewport.set_grid_visible(populated and self.act_grid.isChecked())
         if not self.entities:
             self.viewport.empty_label.setText("拖入文件或文件夹")
@@ -1573,6 +1616,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
     def _apply_pending(self, entity: CloudEntity):
         state = self._pending_display.pop(entity.path, None)
         if state:
+            entity.name = state.get("name") or entity.name
             entity.visible = state.get("visible", True)
             entity.visibility_pinned = state.get("visibility_pinned", entity.visible)
             mode = state.get("color_mode", "height")
@@ -1581,7 +1625,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
             entity.color_field = state.get("color_field", "")
             color_range = state.get("color_range")
             entity.color_range = tuple(color_range) if color_range is not None else None
-            entity.point_size = state.get("point_size", 2.0)
+            entity.point_size = state.get("point_size", DEFAULT_POINT_SIZE)
 
     # ================= 场景操作 =================
     def _remove_entity(self, entity: CloudEntity):
@@ -2200,7 +2244,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self.log("裁剪范围已关闭")
         self._schedule_clip_commit()
 
-    # ================= 处理命令（P2：滤波 + 撤销/重做） =================
+    # ================= 处理命令 =================
     def _current_entity(self):
         if self.content_stack.currentWidget() is self.recording_browser:
             self._flash_status("请点击“当前点云加入场景”后使用点云处理工具。")
@@ -2275,26 +2319,31 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
             return entity
         return worker
 
-    def _run_filter(self, title: str, worker, command: Command | None = None):
+    def _run_filter(self, title: str, worker, command: Command | None = None, *, focus=False):
+        self._run_task(title, worker, lambda e: self._on_filter_done(title, e, command, focus=focus))
+
+    def _run_task(self, title, worker, on_done):
         if self._source_operation is not None:
             self._flash_status("文件移动中，请稍后再处理。", 6000)
             return
         if self._filter_thread is not None:
             self.log("已有处理任务在进行，请稍候")
+            self._flash_status("已有处理任务在进行，请完成后再试。")
             return
         thread = FilterThread(worker, self)
         self.status_task.setText(f"{title}…")
         self.btn_cancel_task.setEnabled(True)
         self.btn_cancel_task.show()
         thread.progress.connect(lambda f: self.status_task.setText(f"{title} {f:.0%}"))
-        thread.done.connect(lambda e: self._on_filter_done(title, e, command))
+        thread.done.connect(on_done)
+        thread.cancelled.connect(lambda: self._flash_status(f"{title}已取消"))
         thread.failed.connect(self._on_filter_failed)
         thread.finished.connect(self._on_filter_finished)
         self._filter_thread = thread
         self.log(f"开始{title}…")
         thread.start()
 
-    def _on_filter_done(self, title: str, entity, command: Command | None = None):
+    def _on_filter_done(self, title: str, entity, command: Command | None = None, *, focus=False):
         if self._closing:
             return
         if isinstance(entity, MeshEntity):
@@ -2331,8 +2380,11 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
                 self.log(f"  {entity.info}")
             self._update_status()
             return
+        previous_camera = self.viewport.camera_state() if focus and self.entities else None
         self._add_entity(entity)
-        self._push_add_history(entity, command)
+        if focus:
+            self.viewport.focus_entity(entity)
+        self._push_add_history(entity, command, previous_camera=previous_camera)
         self.log(f"{title}完成: {entity.name}（{entity.point_count:,} 点）")
         if entity.info:
             self.log(f"  {entity.info}")
@@ -2359,15 +2411,19 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
             self.status_task.setText("正在取消，请稍候…")
 
     # ---------------- 撤销 / 重做 ----------------
-    def _push_add_history(self, entity: CloudEntity, command: Command | None = None):
+    def _push_add_history(self, entity: CloudEntity, command: Command | None = None, *, previous_camera=None):
         def undo():
             self._remove_entity_now(entity)
             source = self._result_sources.get(entity)
             if source in self.entities:
                 self.scene_panel.select_entity(source)
+            if previous_camera:
+                self.viewport.set_camera_state(previous_camera)
 
         def redo():
             self._add_entity(entity)
+            if previous_camera:
+                self.viewport.focus_entity(entity)
 
         self.history.push(f"添加 {entity.name}", undo, redo, command)
         self._update_history_buttons()
@@ -2411,10 +2467,14 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
 
     # ---------------- 状态栏临时提示 ----------------
     def _mode_status_text(self) -> str:
-        mode = getattr(self.viewport, "_mode", None)
+        if self._selection:
+            count = sum(len(indices) for _, indices in self._selection)
+            return f"已选 {count:,} 点 · Esc 清除"
+        mode = self.viewport._mode
         return {"measure": "● 测量中：连续点击加点，显示长度与面积（Esc 退出）",
                 "select": "● 选点中：单击查看坐标与属性（Esc 退出）",
-                "box": "● 框选中：拖拽矩形选择点（Esc 退出）"}.get(mode, "")
+                "lasso": "套索选点 · 拖动圈选 · Esc 退出",
+                "box": "框选 · 拖动矩形 · Esc 退出"}.get(mode, "")
 
     def _flash_status(self, text: str, msec: int = 2600):
         def restore():
@@ -2548,7 +2608,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
                                               min_message="盒内点数过少，请调整范围"),
                          command)
 
-    # ---------------- P3：分割与配准 ----------------
+    # ---------------- 分割与配准 ----------------
     def _transformed_fields(self, source, transform):
         fields = source.subset_fields(slice(None))
         if "normal" in fields:
@@ -2785,28 +2845,176 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         self._run_filter("全局配准", worker)
 
     def _open_transform_dialog(self):
-        source = self._current_entity()
+        browser = self._active_browser()
+        source = browser.scene_cloud() if browser else self._current_entity()
         if source is None:
+            if browser:
+                self._flash_status("请先在预览中显示一帧点云。")
             return
-        dlg = TransformDialog(self, title=f"变换矩阵 · {source.name}")
-        if dlg.exec() != QDialog.Accepted:
-            return
-        matrix = dlg.matrix()
+        dlg = TransformDialog(self, title=f"坐标系与变换 · {source.name}")
         try:
-            fields = self._transformed_fields(source, matrix)
-        except np.linalg.LinAlgError:
-            self._flash_status("变换矩阵不可逆，无法变换法线", 5000)
-            return
-        xyz = registration.apply_transform(source.xyz, matrix)
-        entity = self._make_result(
-            source, "变换", xyz, fields,
-            "应用 4×4 变换" + chr(10)
-            + np.array2string(matrix, precision=5, suppress_small=True))
-        self._add_entity(entity)
-        self._push_add_history(entity)
-        self.log(f"已应用变换：{source.name} → {entity.name}")
+            if dlg.exec() != QDialog.Accepted:
+                return
+            matrix = dlg.matrix()
+            title = "重设坐标系" if dlg.direction.currentIndex() else "移动点云"
+        finally:
+            dlg.deleteLater()
 
-    # ---------------- E25：法线/距离/网格 ----------------
+        def worker(progress, cancel):
+            fields = self._transformed_fields(source, matrix)
+            progress(.25)
+            if cancel():
+                raise OperationCancelled()
+            xyz = registration.apply_transform(source.xyz, matrix)
+            return self._make_result(source, title, xyz, fields,
+                                     np.array2string(matrix, precision=7, suppress_small=True))
+
+        self._run_filter(title, worker, focus=True)
+
+    def _active_browser(self):
+        if self.content_stack.currentWidget() is self.recording_browser:
+            self.recording_browser.play.setChecked(False)
+            return self.recording_browser
+        return None
+
+    def _calibrate(self, extrinsic=False):
+        from ui.widgets.calibration_solver import CalibrationSolver
+
+        browser = self._active_browser()
+        dialog = CalibrationSolver(self, browser, extrinsic=extrinsic)
+        if dialog.exec() == QDialog.Accepted and dialog.solution and browser:
+            result = dialog.solution
+            name = "PnP 外参" if extrinsic else "棋盘格内参"
+            browser._apply_calibration(result.camera, f"{name} · RMS {result.rms:.3f} px")
+            if extrinsic:
+                browser.overlay.setChecked(True)
+            browser._open_fusion_settings()
+        dialog.deleteLater()
+
+    def _stereo_calibrate(self):
+        from ui.widgets.stereo_dialog import StereoCalibration
+
+        dialog = StereoCalibration(self, self._active_browser())
+        if dialog.exec() == QDialog.Accepted and dialog.solution:
+            self._stereo_depth(dialog.solution.rig, dialog.input.mode.currentData())
+        dialog.deleteLater()
+
+    def _stereo_depth(self, rig=None, order=None):
+        from ui.widgets.stereo_dialog import StereoReconstruction
+
+        self._analyze_cloud(StereoReconstruction, self._active_browser(), rig, order)
+
+    def _show_demo(self):
+        from core.demo import valley_surveys
+
+        if self.entities or self.meshes or self._recording_sources:
+            return
+        before, current = valley_surveys()
+        self._demo_entities.update((before, current))
+
+        def show():
+            self._show_cloud_browser()
+            self._add_entity(before)
+            self._add_entity(current)
+            self._refresh_scene()
+            self.viewport.set_orbit_pose([0, 0, 5], -77., 52., 95., False)
+
+        def undo():
+            self._remove_entity_now(current)
+            self._remove_entity_now(before)
+
+        show()
+        self.history.push("两期地形示例", undo, show)
+        self._update_history_buttons()
+        self._flash_status("合成河谷 · 试试下方的「对比两期高程」", 6500)
+
+    def _profile(self):
+        from ui.widgets.profile_dialog import ProfileDialog
+
+        if self._current_entity() is not None:
+            self._analyze_cloud(ProfileDialog)
+
+    def _terrain(self):
+        from ui.widgets.terrain_dialog import TerrainDialog
+
+        self._analyze_cloud(TerrainDialog)
+
+    def _build_map(self):
+        from ui.widgets.mapping_dialog import MappingDialog
+
+        self._analyze_cloud(MappingDialog, self._active_browser())
+
+    def _analyze_cloud(self, dialog_type, *args):
+        try:
+            dialog = dialog_type(self, *args)
+        except ValueError as exc:
+            self._flash_status(str(exc), 6000)
+            return
+        if dialog.exec() == QDialog.Accepted and dialog.solution:
+            cloud = dialog.cloud()
+            self._add_recording_cloud(cloud)
+            self.viewport.focus_entity(cloud)
+            self.log(cloud.info)
+        dialog.deleteLater()
+
+    def _active_views(self):
+        if self.content_stack.currentWidget() is self.recording_browser:
+            return [v.cloud_view for v in (self.recording_browser.left, self.recording_browser.right)
+                    if v.cloud is not None and v.cloud_view is not None and not v.isHidden()]
+        return [self.viewport] if self.entities or self.meshes else []
+
+    def _standard_view(self, key):
+        for view in self._active_views():
+            view.set_standard_view(key, animate=True)
+
+    def _export_view(self):
+        from PySide6.QtCore import QIODevice, QSaveFile
+        from ui.widgets.analysis_dialog import save_path
+
+        views = self._active_views()
+        if not views:
+            self._flash_status("请先显示点云或网格。")
+            return
+        try:
+            frame = views[0].snapshot_image()
+        except (ValueError, RuntimeError) as error:
+            self._flash_status(str(error), 5000)
+            return
+        path = save_path(self, "导出点云视图", "PointLab-view.png")
+        if not path:
+            return
+        file = QSaveFile(path)
+        if not file.open(QIODevice.WriteOnly) or not frame.save(file, "PNG") or not file.commit():
+            file.cancelWriting()
+            QMessageBox.warning(self, "导出点云视图", file.errorString())
+            return
+        self._flash_status(f"已导出 {frame.width()} × {frame.height()} PNG · {path}", 6000)
+
+    def _edit_camera(self):
+        views = self._active_views()
+        if not views:
+            self._flash_status("请先显示一帧点云。")
+            return
+        view = views[0]
+        state = view.camera_state()
+        fields = [{"key": axis, "label": f"中心 {axis} / m", "default": value, "decimals": 6}
+                  for axis, value in zip("XYZ", state["pivot"])]
+        fields += [
+            {"key": key, "label": name, "default": float(np.rad2deg(state[key])), "decimals": 3}
+            for key, name in (("yaw", "方位角 / °"), ("pitch", "俯仰角 / °"))]
+        fields += [{"key": "distance", "label": "距离或正交高度 / m", "min": .001,
+                    "default": view._distance, "decimals": 5},
+                   {"key": "projection", "label": "投影", "kind": "choice",
+                    "default": state["fov"] == 0, "options": [("透视", False), ("正交", True)]}]
+        dialog = ParamDialog(self, "精确设置视角", fields,
+                             "方位角从 +X 轴起算，俯仰角从水平面起算。仅调整观察位置。")
+        if dialog.exec() == QDialog.Accepted:
+            v = dialog.values()
+            for target in views:
+                target.set_orbit_pose([v[a] for a in "XYZ"], v["yaw"], v["pitch"],
+                                      v["distance"], v["projection"])
+        dialog.deleteLater()
+
     def _process_normals(self):
         source = self._current_entity()
         if source is None:
@@ -2955,9 +3163,9 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
                     spec = get_spec(op)
                 except KeyError:
                     continue
-                sub.addAction(spec.label, lambda _=False, o=op: self._run_plugin_command(o))
+                sub.addAction(spec.label, lambda _=False, o=op: self._run_spec(o, plugin=True))
 
-    def _run_plugin_command(self, op: str):
+    def _run_spec(self, op: str, *, plugin=False):
         source = self._current_entity()
         if source is None:
             return
@@ -2966,13 +3174,16 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         if dlg.exec() != QDialog.Accepted:
             return
         command = Command(op, dlg.values())
+        if not plugin:
+            self._run_filter(spec.label, self._command_worker(source, command, spec.label), command)
+            return
 
         def worker(progress, cancel):
             return run_command(source, command, progress, cancel)
 
         self._run_filter(spec.label, worker, command=command)
 
-    # ---------------- P5：处理链与脚本 ----------------
+    # ---------------- 处理链与脚本 ----------------
     def _open_pipeline_dialog(self):
         source = self._current_entity()
         if source is None:
@@ -3001,12 +3212,12 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         if menu is None:
             return
         menu.clear()
-        entries = [p for p in self.settings.recent_files if os.path.exists(p)]
+        entries = list(self.settings.recent_files)
+        if hasattr(self, "scene_panel"):
+            self.scene_panel.set_recent(entries)
         menu.setEnabled(bool(entries))
         for path in entries[: self.settings.max_recent]:
             label = os.path.basename(path) or path
-            if os.path.isdir(path):
-                label += "/"
             act = menu.addAction(label)
             act.setToolTip(path)
             act.triggered.connect(lambda checked=False, p=path: self._open_recent(p))
@@ -3019,8 +3230,14 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
             self.settings.remove_recent(path)
             self._rebuild_recent_menu()
             self.log(f"最近文件已不存在: {path}")
+            self._flash_status(f"找不到 {os.path.basename(path)}，已从最近打开中移除。", 5000)
             return
         self.open_paths([path])
+
+    def _remember_project(self, path):
+        self._mark_project_saved(path)
+        self.settings.add_recent(path)
+        self._rebuild_recent_menu()
 
     def _clear_recent(self):
         self.settings.recent_files.clear()
@@ -3031,8 +3248,8 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         from core import __version__
         QMessageBox.about(
             self, tr("关于 PointLab Studio"),
-            f"<b>PointLab Studio {__version__}</b><br>点云浏览、处理、测量与配准工作站。<br><br>"
-            "渲染 pygfx/wgpu · 算法 numpy/scipy/Open3D<br>"
+            f"<b>PointLab Studio {__version__}</b><br>点云与相机录包工作台 · 同步、标定、建图与标注。<br><br>"
+            "渲染 pygfx / wgpu · 算法 NumPy / SciPy / OpenCV / Open3D<br>"
             f"设置文件：{self.settings_path_hint()}")
 
     def settings_path_hint(self) -> str:
@@ -3060,43 +3277,136 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
     def _toggle_log(self, checked: bool):
         self.log_view.setVisible(checked)
 
+    def _sync_analysis_actions(self):
+        recording = self.content_stack.currentWidget() is self.recording_browser
+        self.act_sync.setEnabled(recording and self.recording_browser.sync_diagnostics.isEnabled())
+
+    def _find_tool(self):
+        from ui.widgets.tool_finder import ToolFinder
+
+        self._sync_analysis_actions()
+        dialog = ToolFinder(self)
+        dialog.exec()
+        choice = dialog.choice
+        dialog.deleteLater()
+        if choice:
+            self.recent_tools = [choice.title] + [t for t in self.recent_tools if t != choice.title][:5]
+            choice.run()
+
+    def _show_guide(self, index=0):
+        if self._guide is None:
+            self._guide = GuideDialog(self, index)
+            self._guide.finished.connect(self._guide_finished)
+        else:
+            self._guide.choose(index)
+        self._guide.show()
+        self._guide.raise_()
+        self._guide.activateWindow()
+
+    def _guide_finished(self, result):
+        dialog, self._guide = self._guide, None
+        action = dialog.action()
+        dialog.deleteLater()
+        if result == QDialog.Accepted:
+            if action == "open":
+                self._open_folder_dialog()
+            elif action == "files":
+                self._open_files_dialog()
+            elif action == "demo":
+                self._show_demo()
+            elif action == "pipeline":
+                self._open_pipeline_dialog()
+            elif action == "sync":
+                self.recording_browser.diagnose_timing()
+            elif action == "intrinsic":
+                self._calibrate(False)
+            elif action == "extrinsic":
+                self._calibrate(True)
+            elif action == "stereo":
+                self._stereo_calibrate()
+            elif action == "map":
+                self._build_map()
+            elif action == "terrain":
+                self._terrain()
+            elif action == "profile":
+                self._profile()
+            elif action == "features":
+                self._run_spec("features")
+            elif action == "camera":
+                self._edit_camera()
+            elif action == "project":
+                self._save_project_dialog()
+
     def _show_shortcuts(self):
-        self.btn_log.setChecked(True)
-        self.log(HELP_TEXT)
+        self._show_guide(GuideDialog.SHORTCUTS_INDEX)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._fit_tool_search()
         narrow = self.width() < 980
         if not event.oldSize().isValid() or (event.oldSize().width() < 980) != narrow:
             self.scene_panel.setMinimumWidth(218 if narrow else 250)
             self.act_overview.setChecked(not narrow)
             self._sync_workspace_panes()
 
+    def _fit_tool_search(self):
+        compact = self.width() < (1720 if not self.view_tools.isHidden() else 1040)
+        caption = "" if compact else "查找工具    Ctrl+K"
+        if caption != self.btn_search.text():
+            self.btn_search.setText(caption)
+            self.btn_search.setToolButtonStyle(Qt.ToolButtonIconOnly if compact else Qt.ToolButtonTextBesideIcon)
+
     def _sync_workspace_panes(self):
         available = (self.content_stack.currentWidget() is self.frame_browser
                      and bool(self.entities or self.meshes))
-        self.act_overview.setEnabled(available)
-        show_overview = available and self.act_overview.isChecked()
+        has_view = available or self.content_stack.currentWidget() is self.recording_browser
+        self.header.set_tools_visible(has_view)
+        self._fit_tool_search()
+        self.act_focus.setEnabled(has_view)
+        self.btn_focus.setVisible(has_view)
+        if not has_view and self.act_focus.isChecked():
+            self.act_focus.setChecked(False)
+            return
+        focus = self.act_focus.isChecked()
+        if self.btn_focus.property("focused") != focus:
+            self.btn_focus.setProperty("focused", focus)
+            self.btn_focus.setToolTip("退出专注视图（F11）" if focus else "专注视图（F11）")
+            self._apply_icons()
+        self.act_demo.setEnabled(not (self.entities or self.meshes or self._recording_sources))
+        self.demo_analysis.setVisible(available and len(self.entities) == 2
+                                      and all(e in self._demo_entities for e in self.entities))
+        self.act_overview.setEnabled(available and not focus)
+        show_overview = available and self.act_overview.isChecked() and not focus
         self.overview_scroll.setVisible(show_overview)
-        self.scene_panel.setVisible(not show_overview or self.width() >= 980)
+        self.scene_panel.setVisible(not focus and (not show_overview or self.width() >= 980))
 
     def _refresh_scene(self):
-        for entity in self.entities:
-            self.scene_panel.update_entity(entity)
+        self.scene_panel.update_entities(self.entities)
+        if self._selection and self.viewport._mode == "lasso":
+            self._set_point_selection([])
         self.viewport.set_entities([e for e in self.entities if e.visible and e.xyz is not None])
+        if not self.viewport.entities and self.viewport._mode == "lasso":
+            self.viewport.set_interaction_mode(None)
         if self._scene_box_tool is not None:
             self._scene_box_tool.refresh_entities()
         self._update_frame_browser()
         self._update_status()
 
     def _on_fps(self, fps: float):
-        if self.content_stack.currentWidget() is self.recording_browser:
-            return
+        if self.content_stack.currentWidget() is not self.recording_browser:
+            self._display_fps(fps)
+
+    def _display_fps(self, fps: float):
         self.status_fps.setText(f"{fps:.0f} FPS")
+        self._fps_timeout.start()
 
     def _update_status(self):
         self._sync_workspace_panes()
-        if self.content_stack.currentWidget() is self.recording_browser:
+        browsing = self.content_stack.currentWidget() is self.recording_browser
+        populated = bool(self.entities or self.meshes or browsing)
+        self.status_mem.setVisible(populated)
+        self.status_fps.setVisible(populated)
+        if browsing:
             browser = self.recording_browser
             total = sum(view.cloud.point_count for view in (browser.left, browser.right) if view.cloud is not None)
             images = [view.frame.value for view in (browser.left, browser.right)
@@ -3105,7 +3415,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
             details.extend(f"图像 {image.shape[1]} × {image.shape[0]}" for image in images)
             self.status_points.setText("采集浏览")
             self.status_points.setToolTip(" · ".join(details) or "在左侧场景选择数据流")
-            self.status_mem.setText(f"帧缓存 {browser._cache_bytes / 1024**2:,.0f} MB")
+            self.status_mem.setText(f"帧缓存 {browser._cache_bytes / 1024**2:,.1f} MB")
             return
         total = sum(e.point_count for e in self.entities)
         preview = sum(1 for e in self.entities if e.xyz is not None and e.is_preview)
@@ -3114,13 +3424,11 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
             mem += sum(f.data.nbytes for f in e.fields.values())
         mem += sum(m.vertices.nbytes + m.triangles.nbytes for m in self.meshes)
 
-        self.status_points.setText(f"已加载 {total:,} 点" + (f"（{preview} 片预览）" if preview else ""))
+        summary = f"已加载 {total:,} 点" if populated else "就绪"
+        self.status_points.setText(summary + (f"（{preview} 片预览）" if preview else ""))
         self.status_points.setToolTip(self.status_points.text())
-        self.status_mem.setText(f"{mem / 1024**2:,.0f} MB")
-        try:
-            self.overview.set_scene_stats(len(self.entities), total, mem)
-        except Exception:
-            pass
+        self.status_mem.setText(f"{mem / 1024**2:,.0f} MB" if mem >= 1024**2 else f"{mem / 1024:,.1f} KB")
+        self.overview.set_scene_stats(len(self.entities), total, mem)
         self._show_clip_statistics()
         if self.meshes:
             self.overview.v_scene.setText(self.overview.v_scene.text() + f" · {len(self.meshes)} 个网格")
@@ -3145,7 +3453,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
     # ================= 文件 =================
     def _open_files_dialog(self):
         files, _ = QFileDialog.getOpenFileNames(self, "打开文件", self.settings.last_dir,
-            "支持的数据 (*.pcap *.pcapng *.mcap *.bag *.db3 *.bin *.pcd *.ply *.xyz *.xyzn *.xyzrgb *.pts *.las *.laz *.e57 *.npy *.npz *.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp *.gif *.txt *.csv *.tsv *.log *.json *.yaml *.yml);;采集包 (*.pcap *.pcapng *.mcap *.bag *.db3);;点云 (*.bin *.pcd *.ply *.xyz *.xyzn *.xyzrgb *.pts *.las *.laz *.e57 *.npy *.npz);;图像 (*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp *.gif);;文本与表格 (*.txt *.csv *.tsv *.log *.json *.yaml *.yml);;所有文件 (*)")
+            "支持的数据 (*.pcap *.pcapng *.mcap *.bag *.db3 *.uyvy.zst *.bin *.pcd *.ply *.xyz *.xyzn *.xyzrgb *.pts *.las *.laz *.e57 *.npy *.npz *.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp *.gif *.txt *.csv *.tsv *.log *.json *.yaml *.yml);;采集包 (*.pcap *.pcapng *.mcap *.bag *.db3 *.uyvy.zst);;点云 (*.bin *.pcd *.ply *.xyz *.xyzn *.xyzrgb *.pts *.las *.laz *.e57 *.npy *.npz);;图像 (*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp *.gif);;文本与表格 (*.txt *.csv *.tsv *.log *.json *.yaml *.yml);;所有文件 (*)")
         if files:
             self.open_paths(files)
 
@@ -3166,7 +3474,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         if not path:
             path, _ = QFileDialog.getOpenFileName(
                 self, "打开采集包", self.settings.last_dir,
-                "采集包 (*.pcap *.pcapng *.mcap *.bag *.db3);;所有文件 (*)")
+                "采集包 (*.pcap *.pcapng *.mcap *.bag *.db3 *.uyvy.zst);;所有文件 (*)")
         if not path:
             return
         path = os.path.abspath(path)
@@ -3224,7 +3532,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
     @staticmethod
     def _write_asset(entity: CloudEntity, path: str) -> None:
         """派生点云落盘为 npz（xyz + 全部标量场），避免工程只存路径而丢失结果。"""
-        arrays = {"xyz": np.asarray(entity.xyz, dtype=np.float64)}
+        arrays = {"xyz": np.asarray(entity.xyz)}
         for name, field in entity.fields.items():
             arrays["field__" + name] = np.asarray(field.data)
             arrays["kind__" + name] = np.array(str(field.kind))
@@ -3363,13 +3671,12 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
                     "linked": self.frame_browser.linked.isChecked(),
                 },
             }
-            temporary = path + ".tmp"
-            with open(temporary, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-            os.replace(temporary, path)
+            with atomic_output(path) as temporary:
+                with open(temporary, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
             self.log(f"工作区已保存: {path}（{len(files)} 片源点云，{len(derived)} 片派生点云，{len(meshes)} 个网格）")
             self._flash_status("工作区已保存")
-            self._mark_project_saved(path)
+            self._remember_project(path)
             return True
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "保存失败", str(exc))
@@ -3435,25 +3742,57 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
         entity = self._current_entity()
         if entity is None:
             return
-        if clipped:
-            if self.viewport._clip_box is None:
-                self._flash_status("请先启用裁剪范围")
-                return
-            mn, mx = self.viewport._clip_box
-            keep = np.all((entity.xyz >= mn) & (entity.xyz <= mx), axis=1)
-            if not keep.any():
-                self._flash_status("当前点云在裁剪框内没有点")
-                return
-            entity = self._make_result(entity, "裁剪", entity.xyz[keep],
-                                       entity.subset_fields(keep), "裁剪内点云")
-        default = os.path.splitext(entity.name)[0] + ".ply"
+        if self._filter_thread is not None or self._source_operation is not None:
+            self._flash_status("请等待当前任务完成后再导出。")
+            return
+        if clipped and self.viewport._clip_box is None:
+            self._flash_status("请先启用裁剪范围")
+            return
+        if entity.is_preview and QMessageBox.question(
+                self, "仅导出已加载的点",
+                f"当前只加载了 {entity.point_count:,} 个采样点（约 {entity.loaded:.1%}）。\n"
+                "未加载的点不会写入文件。继续导出吗？",
+                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
+            return
+        bounds = tuple(np.copy(v) for v in self.viewport._clip_box) if clipped else None
+        default = os.path.splitext(entity.name)[0] + ("_裁剪.ply" if clipped else ".ply")
         path, selected_filter = QFileDialog.getSaveFileName(
-            self, "导出裁剪内点云" if clipped else "导出当前点云（完整数据）", default,
+            self, "导出裁剪内点云" if clipped else f"导出当前点云（{entity.point_count:,} 点）", default,
             "PLY 点云 (*.ply);;PCD 点云 (*.pcd);;LAS 点云 (*.las);;PTS 点云 (*.pts);;XYZ 文本 (*.xyz)")
-        if path:
-            if not os.path.splitext(path)[1]:
-                path += selected_filter.split("*", 1)[1].split(")", 1)[0]
-            self.export_entity(entity, path)
+        if not path:
+            return
+        if not os.path.splitext(path)[1]:
+            path += selected_filter.split("*", 1)[1].split(")", 1)[0]
+            if os.path.exists(path) and QMessageBox.question(
+                    self, "确认覆盖", f"文件已存在，是否覆盖？\n{path}",
+                    QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
+                return
+        # 保留启动导出时的数组引用。切换帧和撤销不会改变正在写出的内容。
+        source = replace(entity, fields=entity.fields.copy())
+
+        def worker(progress, cancel):
+            from core.io.exporters import export_entity
+
+            cloud = source
+            if bounds is not None:
+                mn, mx = bounds
+                keep = np.ones(source.point_count, dtype=bool)
+                for axis in range(3):
+                    if cancel():
+                        raise OperationCancelled()
+                    values = source.xyz[:, axis]
+                    keep &= (values >= mn[axis]) & (values <= mx[axis])
+                if not keep.any():
+                    raise ValueError("当前点云在裁剪框内没有点")
+                cloud = replace(source, xyz=source.xyz[keep], fields=source.subset_fields(keep))
+            export_entity(cloud, path, progress=progress, cancel=cancel)
+            return cloud.point_count
+
+        def completed(count):
+            self.log(f"已导出: {path}（{count:,} 点）")
+            self._flash_status(f"已导出 {os.path.basename(path)} · {count:,} 点")
+
+        self._run_task("导出裁剪内点云" if clipped else "导出点云", worker, completed)
 
     def export_entity(self, entity: CloudEntity, path: str) -> bool:
         """导出点云（非对话框入口，供测试/脚本复用）。"""
@@ -3522,14 +3861,19 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
                     missing.append(source)
                     continue
                 entries.append(dict(entry, path=source))
+            # 工作区的源文件已经分类，不再逐个探测或挤占“最近打开”。
+            by_path = {os.path.normcase(e.path): e for e in self.entities if e.path}
             for entry in entries:
-                self._pending_display[entry["path"]] = entry
-                existing = next((e for e in self.entities if e.path == entry["path"]), None)
+                existing = by_path.get(os.path.normcase(entry["path"]))
+                key = existing.path if existing is not None else entry["path"]
+                self._pending_display[key] = entry
                 if existing is not None:
                     self._apply_pending(existing)
-            self.open_paths([e["path"] for e in entries])
+            if entries:
+                self._register_files([e["path"] for e in entries])
+                by_path.update((os.path.normcase(e.path), e) for e in self.entities[initial_count:])
             for index, entry in enumerate(entries):
-                entity = next((e for e in self.entities if e.path == entry["path"]), None)
+                entity = by_path.get(os.path.normcase(entry["path"]))
                 if entity is not None:
                     restored_order[entity] = entry.get("order", index)
 
@@ -3555,7 +3899,7 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
                 entity.color_field = entry.get("color_field", "")
                 color_range = entry.get("color_range")
                 entity.color_range = tuple(color_range) if color_range is not None else None
-                entity.point_size = float(entry.get("point_size", 2.0))
+                entity.point_size = float(entry.get("point_size", DEFAULT_POINT_SIZE))
                 entity.info = entry.get("info", "工作区内嵌派生点云")
                 entity.loaded = float(entry.get("loaded", 1.0))
                 entity.tier = entry.get("tier", tier_by_points(entity.point_count))
@@ -3610,8 +3954,8 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
                 self.log(f"有 {derived_failed} 个派生数据未能恢复")
                 self._flash_status("部分工作区数据未能恢复，请查看日志", 6000)
                 return False
-            self._mark_project_saved(path)
             self._restore_recordings(data.get("recordings", {}), base)
+            self._remember_project(path)
             return True
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "打开失败", str(exc))
@@ -3633,6 +3977,8 @@ class MainWindow(RecordingSessionMixin, ProjectSessionMixin, QMainWindow):
             event.ignore()
             return
         self._closing = True
+        if self._guide is not None:
+            self._guide.reject()
         self.recording_browser.cancel()
         if self._recording_dialog is not None:
             self._recording_dialog.reject()

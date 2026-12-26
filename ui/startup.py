@@ -9,12 +9,11 @@ import sys
 import threading
 
 from PySide6.QtCore import QElapsedTimer, QEventLoop, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPixmap, QRadialGradient
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPixmap, QPainterPath
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QApplication, QSplashScreen
 
 from core import __version__
-from ui.theme.tokens import get_theme
 
 
 RESOURCES = Path(__file__).resolve().parents[1] / "resources"
@@ -25,7 +24,12 @@ class StartupScreen(QSplashScreen):
 
     def __init__(self, theme="dark", *, auto_show=True):
         super().__init__()
-        self.colors = get_theme(theme)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self._backdrop_size = None
+        self._light = theme == "light"
+        self._caption = QFont()
+        self._caption.setFamilies(["Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC"])
+        self._caption.setPixelSize(14)
         self.progress = None
         self.displayed_progress = 0.0
         self.message = "正在启动工作台…"
@@ -35,7 +39,7 @@ class StartupScreen(QSplashScreen):
         self._clock.start()
         self._last_frame = 0
         self._timer = QTimer(self)
-        self._timer.setInterval(16)
+        self._timer.setInterval(25)
         self._timer.setTimerType(Qt.PreciseTimer)
         self._timer.timeout.connect(self._animate)
         self.setWindowTitle("PointLab Studio · 正在启动")
@@ -63,72 +67,90 @@ class StartupScreen(QSplashScreen):
                 self.displayed_progress = float(self.progress)
         self._paint_frame()
 
+    def _backdrop(self, ratio, scale):
+        canvas = QPixmap(round(780 * ratio * scale), round(440 * ratio * scale))
+        canvas.setDevicePixelRatio(ratio)
+        canvas.fill(Qt.transparent)
+        painter = QPainter(canvas)
+        painter.scale(scale, scale)
+        painter.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing
+                               | QPainter.SmoothPixmapTransform)
+        frame = QPainterPath()
+        frame.addRoundedRect(QRectF(0, 0, 780, 440), 22, 22)
+        painter.setClipPath(frame)
+        painter.fillPath(frame, QColor("#041121"))
+        painter.drawPixmap(QRectF(0, 0, 780, 440), self._art, QRectF(self._art.rect()))
+        if self._light:
+            pane = QPainterPath()
+            pane.moveTo(0, 0)
+            pane.lineTo(385, 0)
+            pane.cubicTo(415, 160, 291, 325, 345, 440)
+            pane.lineTo(0, 440)
+            pane.closeSubpath()
+            wash = QLinearGradient(25, 0, 340, 440)
+            wash.setColorAt(0, QColor("#FFFFFF"))
+            wash.setColorAt(.72, QColor("#E8F4FF"))
+            wash.setColorAt(1, QColor("#C9E5FE"))
+            painter.fillPath(pane, wash)
+        else:
+            fade = QLinearGradient(0, 0, 500, 0)
+            fade.setColorAt(0, QColor(11, 35, 66, 248))
+            fade.setColorAt(.55, QColor(5, 21, 44, 165))
+            fade.setColorAt(1, Qt.transparent)
+            painter.fillRect(QRectF(0, 0, 780, 440), fade)
+        self._logo.render(painter, QRectF(41, 38, 46, 46))
+        font = QFont()
+        font.setFamilies(["Segoe UI Variable", "Segoe UI", "Ubuntu Sans", "Noto Sans"])
+        font.setWeight(QFont.DemiBold)
+        font.setPixelSize(13)
+        painter.setFont(font)
+        painter.setPen(QColor("#2260A0" if self._light else "#A8D8FF"))
+        painter.drawText(99, 66, f"v{__version__}")
+        font.setPixelSize(57)
+        font.setLetterSpacing(QFont.AbsoluteSpacing, -2)
+        painter.setFont(font)
+        painter.setPen(QColor("#0C274B" if self._light else "#F4F9FF"))
+        painter.drawText(41, 165, "PointLab")
+        font.setPixelSize(46)
+        font.setWeight(QFont.Medium)
+        font.setLetterSpacing(QFont.AbsoluteSpacing, -1)
+        painter.setFont(font)
+        painter.setPen(QColor("#076DDF" if self._light else "#75D9FF"))
+        painter.drawText(43, 215, "Studio")
+        painter.setFont(self._caption)
+        painter.setPen(QColor("#385A81" if self._light else "#C5D9ED"))
+        painter.drawText(46, 255, "多传感器点云工作台")
+        painter.end()
+        return canvas
+
     def _paint_frame(self):
         phase = self._clock.elapsed() / 1000
         ratio = self.devicePixelRatioF()
         available = self.screen().availableSize()
         scale = min(1, available.width() / 780, available.height() / 440)
-        canvas = QPixmap(round(780 * ratio * scale), round(440 * ratio * scale))
-        canvas.setDevicePixelRatio(ratio)
-        canvas.fill(QColor("#030d1b"))
+        if self._backdrop_size != (ratio, scale):
+            self._background = self._backdrop(ratio, scale)
+            self._backdrop_size = ratio, scale
+        canvas = QPixmap(self._background)
         painter = QPainter(canvas)
         painter.scale(scale, scale)
-        painter.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing
-                               | QPainter.SmoothPixmapTransform)
-        if not self._art.isNull():
-            # A slight overscan leaves room for a slow, subpixel camera drift.
-            painter.drawPixmap(QRectF(-10 + math.sin(phase / 6) * 3,
-                                      -6 + math.cos(phase / 7) * 2, 800, 452),
-                               self._art, QRectF(self._art.rect()))
-        glow = QRadialGradient(600, 240, 235)
-        glow.setColorAt(0, QColor(31, 148, 232, round(5 + 3 * math.sin(phase / 2))))
-        glow.setColorAt(1, QColor(31, 148, 232, 0))
-        painter.fillRect(QRectF(0, 0, 780, 440), glow)
-        sweep_x = 330 + (1 - math.cos(phase * math.tau / 9)) * 280
-        sweep = QLinearGradient(sweep_x - 95, 0, sweep_x + 95, 0)
+        painter.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        sweep_x = 385 + (1 - math.cos(phase * math.tau / 6)) * 180
+        sweep = QLinearGradient(sweep_x - 65, 0, sweep_x + 65, 0)
         sweep.setColorAt(0, QColor(71, 187, 255, 0))
-        sweep.setColorAt(0.5, QColor(71, 187, 255, 13))
+        sweep.setColorAt(.5, QColor(71, 187, 255, 20))
         sweep.setColorAt(1, QColor(71, 187, 255, 0))
+        painter.setCompositionMode(QPainter.CompositionMode_SourceAtop)
         painter.fillRect(QRectF(0, 0, 780, 440), sweep)
-        self._logo.render(painter, QRectF(44, 38, 34, 34))
-        font = QFont()
-        font.setFamilies(["Segoe UI Variable", "Segoe UI", "Ubuntu Sans", "Noto Sans", "DejaVu Sans"])
-        font.setPixelSize(10)
-        font.setLetterSpacing(QFont.AbsoluteSpacing, 1.1)
-        painter.setFont(font)
-        painter.setPen(QColor("#98b3c9"))
-        painter.drawText(90, 60, "POINT CLOUD WORKSTATION")
-        title = QFont(font)
-        title.setPixelSize(57)
-        title.setWeight(QFont.DemiBold)
-        title.setLetterSpacing(QFont.AbsoluteSpacing, -2)
-        painter.setFont(title)
-        painter.setPen(QColor("#eff7ff"))
-        painter.drawText(41, 168, "PointLab")
-        subtitle = QFont(font)
-        subtitle.setPixelSize(26)
-        subtitle.setWeight(QFont.Light)
-        subtitle.setLetterSpacing(QFont.AbsoluteSpacing, 7)
-        painter.setFont(subtitle)
-        painter.drawText(46, 214, "STUDIO")
-        caption = QFont(font)
-        caption.setFamilies(["Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC"])
-        caption.setLetterSpacing(QFont.AbsoluteSpacing, 0)
-        caption.setPixelSize(12)
-        painter.setFont(caption)
-        painter.setPen(QColor("#9db5c9"))
-        painter.drawText(46, 260, "点云浏览 · 处理 · 分析")
-        painter.setPen(QColor("#d0e3f2"))
+        painter.setFont(self._caption)
+        painter.setPen(QColor("#35577C" if self._light else "#B6CFE6"))
         painter.drawText(QRectF(44, 342, 540, 28), Qt.AlignLeft | Qt.AlignVCenter, self.message)
-        painter.setFont(font)
-        painter.setPen(QColor("#7d99b1"))
-        painter.drawText(44, 415, f"v{__version__}")
         if self.progress is not None:
             painter.setPen(QColor("#d0e3f2"))
             painter.drawText(QRectF(610, 342, 126, 28), Qt.AlignRight | Qt.AlignVCenter,
                              f"{int(self.displayed_progress)}%")
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("#183044"))
+        painter.setBrush(QColor("#31516F" if self._light else "#183044"))
         painter.drawRoundedRect(QRectF(44, 385, 692, 3), 1.5, 1.5)
         if self.progress is None:
             painter.save()

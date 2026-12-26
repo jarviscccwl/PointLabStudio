@@ -11,12 +11,12 @@
 from __future__ import annotations
 
 import os
-import io
 from typing import Optional
 
 import numpy as np
 
 from core.model.entities import CloudEntity, ScalarField
+from core.io.output import output_blocks
 
 _PLY_TYPES = {
     "char": "i1", "int8": "i1",
@@ -31,37 +31,43 @@ _PLY_TYPES = {
 _PCD_TYPES = {"F": "f", "U": "u", "I": "i"}
 
 _XYZ_NAMES = {"x", "y", "z"}
-_COLOR_NAMES = {"red", "green", "blue", "r", "g", "b"}
 
 
 # ---------------- 通用字段提取 ----------------
 
 def _scalar_fields(entity: CloudEntity):
-    """返回 [(name, (N,) float32)]，跳过颜色/法线等向量场。"""
+    """返回标量列的视图，分块写出时再转换精度。"""
     out = []
     for name, field in entity.fields.items():
         data = np.asarray(field.data)
         if field.kind == "color" or data.ndim != 1:
             continue
-        out.append((name, data.astype(np.float32, copy=False)))
+        out.append((name, data))
     return out
 
 
-def _rgb01(entity: CloudEntity) -> Optional[np.ndarray]:
+def _rgb(entity: CloudEntity) -> Optional[np.ndarray]:
     field = entity.fields.get("rgb")
     if field is None:
         return None
-    data = np.asarray(field.data, dtype=np.float32)
+    data = np.asarray(field.data)
     if data.ndim != 2 or data.shape[1] < 3:
         return None
     return data[:, :3]
+
+
+def _color_scale(rgb):
+    # 整数 0/1 是很暗的字节颜色，只有浮点颜色才可能归一化。
+    if rgb is not None and rgb.dtype.kind == "f" and rgb.max(initial=0) <= 1.5:
+        return 255.
+    return 1.
 
 
 def _normals(entity: CloudEntity) -> Optional[np.ndarray]:
     field = entity.fields.get("normal")
     if field is None:
         return None
-    data = np.asarray(field.data, dtype=np.float32)
+    data = np.asarray(field.data)
     return data if data.ndim == 2 and data.shape[1] >= 3 else None
 
 
@@ -70,41 +76,70 @@ def _make_entity(name: str, path: str, xyz: np.ndarray, fields: dict, info: str)
                        fields=fields, dim_hint=3 + len(fields), info=info)
 
 
+def _write_binary(stream, columns, dtype, rgb, progress, cancel, *, packed=False):
+    """按记录宽度限制暂存区；整片点云共用一个颜色比例。"""
+    count = len(columns[0][1])
+    scale = _color_scale(rgb)
+    size = min(131072, max(1, (4 * 1024**2) // dtype.itemsize))
+    buffer = np.empty(min(size, count), dtype=dtype)
+    for part in output_blocks(count, size, progress, cancel):
+        rows = buffer[:part.stop - part.start]
+        for name, data in columns:
+            rows[name] = data[part].reshape(rows[name].shape)
+        if rgb is not None:
+            colors = np.asarray(rgb[part], dtype=np.float32) * scale
+            np.clip(colors, 0, 255, out=colors)
+            if packed:
+                # PCD 的 float32 rgb 实际保存 0x00RRGGBB 的位模式。
+                r, g, b = colors.astype(np.uint32).T
+                rows["rgb"].view("<u4")[:] = (r << 16) | (g << 8) | b
+            else:
+                rows["red"], rows["green"], rows["blue"] = colors.T
+        stream.write(rows.view(np.uint8))
+
+
+def _binary_table(stream, dtype, count, kind):
+    """只映射顶点记录，各列转换到独立数组后即可释放文件。"""
+    offset = stream.tell()
+    remaining = os.fstat(stream.fileno()).st_size - offset
+    if not dtype.itemsize or count < 0 or count * dtype.itemsize > remaining:
+        raise ValueError(f"{kind} 点数与实际数据长度不符")
+    if not count:
+        return np.empty(0, dtype=dtype)
+    return np.memmap(stream, mode="r", dtype=dtype, offset=offset, shape=(count,))
+
+
 # ---------------- PLY ----------------
 
-def write_ply(entity: CloudEntity, path: str) -> None:
-    xyz = np.asarray(entity.xyz, dtype=np.float32)
+def write_ply(entity: CloudEntity, path: str, *, progress=None, cancel=None) -> None:
+    xyz = np.asarray(entity.xyz)
     n = xyz.shape[0]
     scalars = _scalar_fields(entity)
-    rgb = _rgb01(entity)
+    rgb = _rgb(entity)
     normals = _normals(entity)
 
-    props = [("x", "f4"), ("y", "f4"), ("z", "f4")]
-    props += [(name, "f4") for name, _ in scalars]
+    columns = [(axis, xyz[:, i]) for i, axis in enumerate("xyz")] + scalars
     if normals is not None:
-        props += [("nx", "f4"), ("ny", "f4"), ("nz", "f4")]
+        columns.extend(("n" + axis, normals[:, i]) for i, axis in enumerate("xyz"))
+    props = [(name, "f4") for name, _ in columns]
     if rgb is not None:
         props += [("red", "u1"), ("green", "u1"), ("blue", "u1")]
+    for name, _ in props:
+        if not name or any(c.isspace() for c in name) or "\x00" in name:
+            raise ValueError(f"PLY 字段名称无效：{name!r}")
+    if any(len(data) != n for _, data in columns) or (rgb is not None and len(rgb) != n):
+        raise ValueError("PLY 字段长度与点数不一致")
+    dtype = np.dtype([(name, "<" + dt) for name, dt in props])
 
     with open(path, "wb") as f:
         f.write(b"ply\nformat binary_little_endian 1.0\n")
         f.write(f"element vertex {n}\n".encode())
-        for name, dtype in props:
-            kind = "uchar" if dtype == "u1" else "float"
+        for name, code in props:
+            kind = "uchar" if code == "u1" else "float"
             f.write(f"property {kind} {name}\n".encode())
         f.write(b"end_header\n")
 
-        dtype = np.dtype([(name, "<" + dt) for name, dt in props])
-        rows = np.empty(n, dtype=dtype)
-        rows["x"], rows["y"], rows["z"] = xyz[:, 0], xyz[:, 1], xyz[:, 2]
-        for name, data in scalars:
-            rows[name] = data
-        if normals is not None:
-            rows["nx"], rows["ny"], rows["nz"] = normals[:, 0], normals[:, 1], normals[:, 2]
-        if rgb is not None:
-            cols = np.clip(rgb * 255.0 if rgb.max(initial=0.0) <= 1.5 else rgb, 0, 255).astype(np.uint8)
-            rows["red"], rows["green"], rows["blue"] = cols[:, 0], cols[:, 1], cols[:, 2]
-        f.write(rows.tobytes())
+        _write_binary(f, columns, dtype, rgb, progress, cancel)
 
 
 def read_ply(path: str) -> CloudEntity:
@@ -117,7 +152,7 @@ def read_ply(path: str) -> CloudEntity:
             line = f.readline()
             if not line:
                 raise ValueError("PLY 头不完整")
-            parts = line.decode("ascii", "ignore").split()
+            parts = line.decode("utf-8", "replace").split()
             if not parts:
                 continue
             key = parts[0]
@@ -138,18 +173,13 @@ def read_ply(path: str) -> CloudEntity:
         if fmt.startswith("binary"):
             endian = "<" if "little" in fmt else ">"
             dtype = np.dtype([(n, endian + t) for n, t in props])
-            raw = f.read(dtype.itemsize * count)
-            table = np.frombuffer(raw, dtype=dtype, count=count)
+            table = _binary_table(f, dtype, count, "PLY")
         else:
-            rows = []
-            for _ in range(count):
-                line = f.readline()
-                if not line:
-                    break
-                rows.append([float(v) for v in line.split()])
-            if not rows:
+            if count <= 0:
                 raise ValueError("PLY 顶点为空")
-            table = np.asarray(rows, dtype=np.float64)
+            table = np.loadtxt(f, dtype=np.float64, ndmin=2, max_rows=count)
+            if table.shape != (count, len(props)):
+                raise ValueError("PLY 顶点数量或字段数与实际数据不符")
 
     if table.dtype.names:
         names = list(table.dtype.names)
@@ -164,27 +194,31 @@ def read_ply(path: str) -> CloudEntity:
         def get(name: str):
             return table[:, index[name]] if name in index else None
 
-    xyz = np.stack([get("x"), get("y"), get("z")], axis=1).astype(np.float32)
+    xyz = np.stack([get("x"), get("y"), get("z")], axis=1, dtype=np.float32)
     fields = {}
 
-    if get("red") is not None and get("green") is not None and get("blue") is not None:
-        rgb = np.stack([get("red"), get("green"), get("blue")], axis=1).astype(np.float32)
-        if rgb.max(initial=0.0) > 1.5:
+    channels = next((keys for keys in (("red", "green", "blue"), ("r", "g", "b"))
+                     if all(k in index for k in keys)), ())
+    if channels:
+        rgb = np.stack([get(k) for k in channels], axis=1, dtype=np.float32)
+        types = dict(props)
+        if all(types[k] == "u1" for k in channels) or rgb.max(initial=0.0) > 1.5:
             rgb /= 255.0
         fields["rgb"] = ScalarField("rgb", rgb, kind="color")
 
     for name in names:
         key = name.lower()
-        if key in _XYZ_NAMES or key in _COLOR_NAMES or key.startswith("normal_") or key in {"nx", "ny", "nz"}:
+        if key in _XYZ_NAMES or name in channels or key.startswith("normal_") or key in {"nx", "ny", "nz"}:
             continue
-        data = np.asarray(get(name), dtype=np.float32)
+        # 不让单个字段的视图长期持有整个二进制文件。
+        data = np.array(get(name), dtype=np.float32, copy=True)
         fields[name] = ScalarField(name, data)
 
     normals = None
     if all(get(k) is not None for k in ("nx", "ny", "nz")):
-        normals = np.stack([get("nx"), get("ny"), get("nz")], axis=1).astype(np.float32)
+        normals = np.stack([get("nx"), get("ny"), get("nz")], axis=1, dtype=np.float32)
     elif all(get("normal_" + k) is not None for k in "xyz"):
-        normals = np.stack([get("normal_" + k) for k in "xyz"], axis=1).astype(np.float32)
+        normals = np.stack([get("normal_" + k) for k in "xyz"], axis=1, dtype=np.float32)
     if normals is not None:
         fields["normal"] = ScalarField("normal", normals, kind="normal")
 
@@ -193,23 +227,19 @@ def read_ply(path: str) -> CloudEntity:
 
 # ---------------- PCD ----------------
 
-def write_pcd(entity: CloudEntity, path: str) -> None:
-    xyz = np.asarray(entity.xyz, dtype=np.float32)
+def write_pcd(entity: CloudEntity, path: str, *, progress=None, cancel=None) -> None:
+    xyz = np.asarray(entity.xyz)
     n = xyz.shape[0]
     rgb_data, normal_data = entity.field("rgb"), entity.field("normal")
-    rgb = (_rgb01(entity) if rgb_data is not None and np.shape(rgb_data) == (n, 3) else None)
+    rgb = np.asarray(rgb_data) if np.shape(rgb_data) == (n, 3) else None
     normals = (np.asarray(normal_data) if normal_data is not None and np.shape(normal_data) == (n, 3) else None)
-    properties = [(axis, xyz[:, index]) for index, axis in enumerate(("x", "y", "z"))]
+    properties = [(axis, xyz[:, index]) for index, axis in enumerate("xyz")]
     for name, field in entity.fields.items():
         if name == "rgb" and rgb is not None or name == "normal" and normals is not None:
             continue
         properties.append((name, np.asarray(field.data)))
     if normals is not None:
         properties.extend((name, normals[:, index]) for index, name in enumerate(("normal_x", "normal_y", "normal_z")))
-    if rgb is not None:
-        cols = np.clip(rgb * 255.0 if rgb.max(initial=0.0) <= 1.5 else rgb, 0, 255).astype(np.uint32)
-        packed = (cols[:, 0] << 16) | (cols[:, 1] << 8) | cols[:, 2]
-        properties.append(("rgb", packed.astype(np.uint32).view(np.float32)))
     names, sizes, types, counts, descriptors = [], [], [], [], []
     for name, data in properties:
         if (not name or not name.isascii() or any(char.isspace() for char in name)
@@ -220,7 +250,7 @@ def write_pcd(entity: CloudEntity, path: str) -> None:
         count = 1 if data.ndim == 1 else data.shape[1]
         if count < 1:
             raise ValueError(f"PCD 字段向量不能为空：{name}")
-        dtype = data.dtype.newbyteorder("<")
+        dtype = np.dtype("<f4") if name in _XYZ_NAMES else data.dtype.newbyteorder("<")
         if dtype.kind == "b":
             dtype = np.dtype("u1")
         if dtype.kind == "f" and dtype.itemsize < 4:
@@ -232,9 +262,13 @@ def write_pcd(entity: CloudEntity, path: str) -> None:
         types.append({"f": "F", "u": "U", "i": "I"}[dtype.kind])
         counts.append(str(count))
         descriptors.append((name, dtype) if count == 1 else (name, dtype, (count,)))
-    rows = np.empty(n, dtype=descriptors)
-    for name, data in properties:
-        rows[name] = data.reshape(rows[name].shape)
+    if rgb is not None:
+        names.append("rgb")
+        sizes.append("4")
+        types.append("F")
+        counts.append("1")
+        descriptors.append(("rgb", "<f4"))
+    dtype = np.dtype(descriptors)
     with open(path, "wb") as f:
         header = [
             "# .PCD v0.7 - Point Cloud Data file format",
@@ -248,7 +282,7 @@ def write_pcd(entity: CloudEntity, path: str) -> None:
         ]
         f.write(("\n".join(header) + "\n").encode())
 
-        f.write(rows.tobytes())
+        _write_binary(f, properties, dtype, rgb, progress, cancel, packed=True)
 
 
 def read_pcd(path: str) -> CloudEntity:
@@ -261,37 +295,42 @@ def read_pcd(path: str) -> CloudEntity:
             text = line.decode("ascii", "ignore").strip()
             if not text or text.startswith("#"):
                 continue
-            key, _, value = text.partition(" ")
-            header[key.upper()] = value.strip()
+            key, value = text.split(maxsplit=1)
+            header[key.upper()] = value
             if key.upper() == "DATA":
-                fmt = value.strip().lower()
+                fmt = value.lower()
                 break
-        body = f.read()
+        names = header["FIELDS"].split()
+        sizes = [int(v) for v in header.get("SIZE", "4 " * len(names)).split()]
+        types = header.get("TYPE", "F " * len(names)).split()
+        counts = [int(v) for v in header.get("COUNT", "1 " * len(names)).split()]
+        n = (int(header["POINTS"]) if "POINTS" in header else
+             int(header.get("WIDTH", 0)) * int(header.get("HEIGHT", 1)))
+        if (not names or len(set(names)) != len(names) or n < 0
+                or not len(names) == len(sizes) == len(types) == len(counts)):
+            raise ValueError("PCD 字段定义不完整或重复")
 
-    names = header["FIELDS"].split()
-    sizes = [int(v) for v in header.get("SIZE", "4 " * len(names)).split()]
-    types = header.get("TYPE", "F " * len(names)).split()
-    counts = [int(v) for v in header.get("COUNT", "1 " * len(names)).split()]
-    n = int(header.get("POINTS", "0"))
-    if (not names or len(set(names)) != len(names) or n < 0
-            or not len(names) == len(sizes) == len(types) == len(counts)):
-        raise ValueError("PCD 字段定义不完整或重复")
+        rows = []
+        for name, size, kind, count in zip(names, sizes, types, counts):
+            code = _PCD_TYPES.get(kind.upper())
+            if code is None or count < 1 or size not in (1, 2, 4, 8) or code == "f" and size not in (4, 8):
+                raise ValueError("PCD 字段类型、长度或 COUNT 无效")
+            dtype = np.dtype(f"<{code}{size}")
+            rows.append((name, dtype) if count == 1 else (name, dtype, (count,)))
+        dtype = np.dtype(rows)
 
-    rows = []
-    for name, size, kind, count in zip(names, sizes, types, counts):
-        code = _PCD_TYPES.get(kind.upper())
-        if code is None or count < 1 or size not in (1, 2, 4, 8) or code == "f" and size not in (4, 8):
-            raise ValueError("PCD 字段类型、长度或 COUNT 无效")
-        dtype = np.dtype(f"<{code}{size}")
-        rows.append((name, dtype) if count == 1 else (name, dtype, (count,)))
-    dtype = np.dtype(rows)
-
-    if fmt == "ascii":
-        table = np.loadtxt(io.BytesIO(body), dtype=dtype, ndmin=1)[:n or None]
-    elif fmt == "binary":
-        table = np.frombuffer(body[: dtype.itemsize * n], dtype=dtype, count=n)
-    else:
-        raise ValueError(f"PCD 原生读取暂不支持 DATA {fmt}")
+        if fmt == "ascii":
+            table = np.loadtxt(f, dtype=dtype, ndmin=1, max_rows=n or None)
+        elif fmt == "binary":
+            if not n:
+                n, remainder = divmod(os.fstat(f.fileno()).st_size - f.tell(), dtype.itemsize)
+                if remainder:
+                    raise ValueError("PCD 二进制记录不完整")
+            table = _binary_table(f, dtype, n, "PCD")
+        else:
+            raise ValueError(f"PCD 原生读取暂不支持 DATA {fmt}")
+        if n and len(table) != n:
+            raise ValueError("PCD 点数与实际数据长度不符")
 
     index = {name: i for i, name in enumerate(names)}
 
@@ -300,17 +339,16 @@ def read_pcd(path: str) -> CloudEntity:
             return None
         return np.asarray(table[name])
 
-    xyz = np.stack([get("x"), get("y"), get("z")], axis=1).astype(np.float32)
+    xyz = np.stack([get("x"), get("y"), get("z")], axis=1, dtype=np.float32)
     fields = {}
     packed_rgb = ("rgb" in index and counts[index["rgb"]] == 1 and sizes[index["rgb"]] == 4)
     if packed_rgb:
-        raw = np.asarray(get("rgb"))
-        if raw.dtype == np.float32:
-            packed = raw.view(np.uint32)
-        else:
-            packed = raw.astype(np.uint32)
-        rgb = np.stack([(packed >> 16) & 0xFF, (packed >> 8) & 0xFF, packed & 0xFF], axis=1)
-        fields["rgb"] = ScalarField("rgb", rgb.astype(np.float32) / 255.0, kind="color")
+        packed = get("rgb").view("<u4")
+        rgb = np.empty((len(packed), 3), dtype=np.float32)
+        for channel, shift in enumerate((16, 8, 0)):
+            rgb[:, channel] = (packed >> shift) & 0xFF
+        rgb /= 255.
+        fields["rgb"] = ScalarField("rgb", rgb, kind="color")
 
     skip = {"x", "y", "z", "normal_x", "normal_y", "normal_z"}
     if packed_rgb:
@@ -322,50 +360,48 @@ def read_pcd(path: str) -> CloudEntity:
 
     if get("normal_x") is not None:
         normals = np.stack([get("normal_x"), get("normal_y"), get("normal_z")], axis=1)
-        fields["normal"] = ScalarField("normal", normals.copy(), kind="normal")
+        fields["normal"] = ScalarField("normal", normals, kind="normal")
 
     return _make_entity(os.path.basename(path), path, xyz, fields, f"pcd {fmt}")
 
 
 # ---------------- 文本 ----------------
 
-def write_text(entity: CloudEntity, path: str) -> None:
-    xyz = np.asarray(entity.xyz, dtype=np.float32)
-    scalars = _scalar_fields(entity)
-    rgb = _rgb01(entity)
-    color_scale = 255.0 if rgb is not None and rgb.max(initial=0.0) <= 1.5 else 1.0
-    ext = os.path.splitext(path)[1].lower()
-    sep = "," if ext == ".csv" else " "
-    names = ["x", "y", "z"] + [name for name, _ in scalars] + (["r", "g", "b"] if rgb is not None else [])
-
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        if ext != ".csv":
-            f.write("# columns:" + " " + " ".join(names) + "\n")
-        for i in range(xyz.shape[0]):
-            values = [f"{xyz[i, 0]:.6f}", f"{xyz[i, 1]:.6f}", f"{xyz[i, 2]:.6f}"]
-            values += [f"{data[i]:.6f}" for _, data in scalars]
-            if rgb is not None:
-                cols = rgb[i] * color_scale
-                values += [str(int(round(float(c)))) for c in np.clip(cols, 0, 255)]
-            f.write(sep.join(values) + "\n")
+def write_text(entity: CloudEntity, path: str, *, progress=None, cancel=None) -> None:
+    _write_text_rows(entity, path, _scalar_fields(entity), progress, cancel, pts=False)
 
 
-def write_pts(entity: CloudEntity, path: str) -> None:
+def write_pts(entity: CloudEntity, path: str, *, progress=None, cancel=None) -> None:
     """标准 PTS：首行点数，随后 x y z [intensity] r g b。"""
-    xyz = np.asarray(entity.xyz, dtype=np.float32)
-    rgb = _rgb01(entity)
-    color_scale = 255.0 if rgb is not None and rgb.max(initial=0.0) <= 1.5 else 1.0
-    intensity = entity.fields.get("intensity")
+    intensity = entity.field("intensity")
+    columns = [] if intensity is None else [("intensity", np.asarray(intensity).reshape(-1))]
+    _write_text_rows(entity, path, columns, progress, cancel, pts=True)
+
+
+def _write_text_rows(entity, path, scalars, progress, cancel, *, pts):
+    xyz = np.asarray(entity.xyz)
+    rgb = _rgb(entity)
+    scale = _color_scale(rgb)
+    sep = "," if os.path.splitext(path)[1].lower() == ".csv" else " "
+    names = ["x", "y", "z"] + [name for name, _ in scalars]
+    formats = ["%.6f"] * len(names)
+    if rgb is not None:
+        names.extend(("r", "g", "b"))
+        formats.extend(["%d"] * 3)
+    if any(len(data) != len(xyz) for _, data in scalars) or (rgb is not None and len(rgb) != len(xyz)):
+        raise ValueError("文本字段长度与点数不一致")
     with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(f"{xyz.shape[0]}\n")
-        for i in range(xyz.shape[0]):
-            row = [f"{xyz[i, 0]:.6f}", f"{xyz[i, 1]:.6f}", f"{xyz[i, 2]:.6f}"]
-            if intensity is not None:
-                row.append(f"{float(intensity.data[i]):.6f}")
+        if pts:
+            f.write(f"{len(xyz)}\n")
+        elif sep != ",":
+            f.write("# columns: " + " ".join(names) + "\n")
+        for part in output_blocks(len(xyz), 8192, progress, cancel):
+            columns = [xyz[part]] + [data[part] for _, data in scalars]
             if rgb is not None:
-                cols = rgb[i] * color_scale
-                row += [str(int(round(float(c)))) for c in np.clip(cols, 0, 255)]
-            f.write(" ".join(row) + "\n")
+                colors = np.asarray(rgb[part], dtype=np.float32) * scale
+                np.clip(colors, 0, 255, out=colors)
+                columns.append(np.rint(colors))
+            np.savetxt(f, np.column_stack(columns), fmt=formats, delimiter=sep)
 
 
 def read_text(path: str, ext: str) -> CloudEntity:

@@ -235,7 +235,8 @@ class _ExportWriter(QThread):
                 if fmt in ('ply', 'pcd', 'png_ply'):
                     if cloud is None:
                         raise ValueError(f'第 {position} 帧没有匹配点云，无法导出点云文件')
-                    export_entity(cloud, str(staging / frame_paths[-1].name))
+                    export_entity(cloud, str(staging / frame_paths[-1].name),
+                                  cancel=self.isInterruptionRequested)
                 count += 1
                 self.advanced.emit(count)
             else:

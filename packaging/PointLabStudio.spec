@@ -50,6 +50,7 @@ for size in sizes:
 icon = Path(CONF["workpath"]) / "app.ico"
 icon.write_bytes(struct.pack("<HHH", 0, 1, len(sizes)) + b"".join(entries) + b"".join(images))
 datas = [(str(root / "resources" / pattern), "resources") for pattern in ("*.svg", "*.png")]
+datas.append((str(root / "resources" / "guides" / "*.png"), "resources/guides"))
 for package in ("pygfx.data_files", "pygfx.renderers.wgpu.wgsl", "wgpu", "dash", "plotly"):
     datas += collect_data_files(package)
 for package in ("open3d", "numpy", "scipy", "pygfx", "wgpu", "rendercanvas", "laspy", "pye57", "dash", "plotly"):

@@ -27,6 +27,7 @@ class ResponsiveHeader(QWidget):
         self.secondary.hide()
         self._tools = None
         self._compact = False
+        self._enabled = True
 
     def set_tools(self, tools, separator):
         self._tools = tools
@@ -36,6 +37,15 @@ class ResponsiveHeader(QWidget):
         tools.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         tools.installEventFilter(self)
         self.primary.installEventFilter(self)
+        self._adapt()
+
+    def set_tools_visible(self, visible):
+        if self._enabled == visible:
+            return
+        self._enabled = visible
+        self._tools.setVisible(visible)
+        self._separator.setVisible(visible and not self._compact)
+        self.secondary.setVisible(visible and self._compact)
         self._adapt()
 
     def eventFilter(self, watched, event):
@@ -48,7 +58,7 @@ class ResponsiveHeader(QWidget):
         self._adapt()
 
     def _adapt(self):
-        if self._tools is None:
+        if self._tools is None or not self._enabled:
             return
         margins = self.layout().contentsMargins()
         width = self.row.sizeHint().width() + margins.left() + margins.right()

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 
-from core.algorithms import filters, segmentation
+from core.algorithms import filters, neighborhood, segmentation
+from core.algorithms.terrain import progressive_ground
+from core.algorithms.voxel import VoxelGrid
 from core.cancellation import check_cancel
 from core.color.colormaps import array_to_rgb
 from core.commands.command import Command
@@ -32,10 +34,17 @@ def _apply_voxel(entity, params, progress, cancel):
     voxel = float(params["voxel"])
     colors = array_to_rgb(entity.field("rgb")) if entity.field("rgb") is not None else None
     intensity = entity.field("intensity")
-    xyz, cols, inten = filters.voxel_downsample(
-        entity.xyz, colors=colors, intensity=intensity, voxel=voxel,
-        progress=progress, cancel=cancel)
+    check_cancel(cancel)
+    grid = VoxelGrid.from_points(entity.xyz, voxel, relative=True)
+    xyz, cols, inten = filters.sample_voxels(grid, entity.xyz, colors, intensity, progress, cancel)
     fields = {}
+    extra = entity.fields.keys() - {"rgb", "intensity"}
+    if extra:
+        chosen = grid.representatives(entity.xyz, xyz)
+        for name in entity.fields:
+            if name in extra:
+                field = entity.fields[name]
+                fields[name] = ScalarField(name, field.data[chosen], field.kind)
     if cols is not None:
         fields["rgb"] = ScalarField("rgb", cols, kind="color")
     if inten is not None:
@@ -101,6 +110,26 @@ def _apply_ground(entity, params, progress, cancel):
     return _masked(entity, keep, info)
 
 
+def _apply_progressive_ground(entity, params, progress, cancel):
+    keep = progressive_ground(entity.xyz, **params, progress=progress, cancel=cancel)
+    return _masked(entity, keep, f"渐进形态地面 · 网格 {params['step']:g} m")
+
+
+def _apply_features(entity, params, progress, cancel):
+    values = neighborhood.shape_features(entity.xyz, **params, progress=progress, cancel=cancel)
+    fields = dict(entity.fields)
+    fields.update({name: ScalarField(name, data) for name, data in values.items()})
+    result = _make_result(entity, entity.xyz, fields, f"局部几何特征 · {params['k']} 近邻")
+    result.color_mode, result.color_field, result.color_range = "field", "roughness", None
+    return result
+
+
+def _apply_bilateral(entity, params, progress, cancel):
+    xyz = neighborhood.bilateral_surface(entity.xyz, **params, progress=progress, cancel=cancel)
+    return _make_result(entity, xyz, dict(entity.fields),
+                        f"双边平滑 · {params['k']} 近邻 · {params['iterations']} 轮")
+
+
 def _apply_dbscan(entity, params, progress, cancel):
     eps = float(params["eps"])
     labels = segmentation.dbscan(
@@ -127,11 +156,15 @@ def _iters_def() -> ParamDef:
     return ParamDef("iters", "RANSAC 迭代", kind="int", default=300, minimum=20, maximum=3000)
 
 
+def _neighbors():
+    return ParamDef("k", "邻域点数 k", kind="int", default=24, minimum=3, maximum=256)
+
+
 BUILTIN_SPECS = [
     CommandSpec("voxel", "体素降采样",
                 (ParamDef("voxel", "体素大小 (m)", default=0.2, minimum=1e-4, maximum=1e5,
                           decimals=3),),
-                _apply_voxel, "每格取质心，颜色/强度取均值"),
+                _apply_voxel, "每格取质心，颜色和强度取均值，其他字段取最靠近质心的实测点"),
     CommandSpec("random", "随机采样",
                 (ParamDef("count", "目标点数", kind="int", default=100_000,
                           minimum=1, maximum=2_000_000_000),),
@@ -147,6 +180,13 @@ BUILTIN_SPECS = [
                  ParamDef("min_pts", "最少邻居数", kind="int", default=5, minimum=1,
                           maximum=200)),
                 _apply_ror, "剔除孤立噪点"),
+    CommandSpec("bilateral", "双边平滑",
+                (_neighbors(),
+                 ParamDef("sigma", "法向尺度 (m)", default=.05, minimum=.0001, maximum=100, decimals=4),
+                 ParamDef("iterations", "迭代轮数", kind="int", default=1, minimum=1, maximum=8)),
+                _apply_bilateral, "沿局部法线平滑表面。先用 1 轮，法向尺度取噪声幅度的 2 至 3 倍。"),
+    CommandSpec("features", "局部几何特征", (_neighbors(),), _apply_features,
+                "计算粗糙度、曲率、平面度和线性度。结果默认显示粗糙度，可在标量场中切换。"),
     CommandSpec("crop", "盒裁切",
                 tuple(ParamDef(key, f"{axis} {side}", default=default, decimals=2)
                       for key, axis, side, default in (
@@ -158,6 +198,12 @@ BUILTIN_SPECS = [
                 "RANSAC 拟合最大平面并保留平面内点"),
     CommandSpec("ground", "地面提取", (_dist_def(0.15), _iters_def()), _apply_ground,
                 "拟合水平地面并保留地面点"),
+    CommandSpec("pmf", "渐进形态地面提取",
+                (ParamDef("step", "网格边长 (m)", default=.5, minimum=.001, maximum=100, decimals=3),
+                 ParamDef("radius", "最大窗口半径 (m)", default=5., minimum=.01, maximum=1000),
+                 ParamDef("slope", "坡度（高差 / 水平距离）", default=.15, minimum=0, maximum=10),
+                 ParamDef("height", "地面高度容差 (m)", default=.15, minimum=.001, maximum=100, decimals=3)),
+                _apply_progressive_ground, "适合起伏地面，Z 轴向上。窗口半径应大于待移除物体的一半宽度。"),
     CommandSpec("dbscan", "DBSCAN 聚类",
                 (ParamDef("eps", "邻域半径 (m)", default=0.5, minimum=1e-4, maximum=1e5,
                           decimals=3),

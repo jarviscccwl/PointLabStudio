@@ -96,10 +96,13 @@ class NativePackagingTests(unittest.TestCase):
                 (payload / "_internal" / "libgcc_s.so.1").write_bytes(self.elf(machine))
                 artifact = build.build_deb(payload, architecture, root / "work", root / "dist")
                 metadata = subprocess.check_output(["dpkg-deb", "-f", str(artifact),
-                                                    "Package", "Version", "Architecture"], text=True)
+                                                    "Package", "Version", "Architecture", "Depends"], text=True)
                 self.assertIn("Package: pointlabstudio", metadata)
                 self.assertIn(f"Version: {build.__version__}", metadata)
                 self.assertIn(f"Architecture: {deb_arch}", metadata)
+                for dependency in ("libxcb-cursor0", "libwayland-client0", "libwayland-cursor0",
+                                   "libwayland-egl1", "libatomic1", "libgssapi-krb5-2"):
+                    self.assertIn(dependency, metadata)
                 extracted = root / "extracted"
                 subprocess.run(["dpkg-deb", "-R", str(artifact), str(extracted)], check=True)
                 self.assertEqual((extracted / "opt/pointlabstudio/_internal/library.so").read_bytes(),
@@ -108,8 +111,13 @@ class NativePackagingTests(unittest.TestCase):
                                  0o755)
                 self.assertFalse((extracted / "opt/pointlabstudio/_internal/libstdc++.so.6").exists())
                 self.assertFalse((extracted / "opt/pointlabstudio/_internal/libgcc_s.so.1").exists())
-                desktop = (extracted / "usr/share/applications/pointlabstudio.desktop").read_text()
+                desktop_path = extracted / "usr/share/applications/pointlabstudio.desktop"
+                desktop = desktop_path.read_text(encoding="utf-8")
+                self.assertIn("\nName=PointLab Studio\n", desktop)
                 self.assertIn("Exec=pointlabstudio %f", desktop)
+                self.assertIn("Icon=pointlabstudio\n", desktop)
+                if shutil.which("desktop-file-validate"):
+                    subprocess.run(["desktop-file-validate", str(desktop_path)], check=True)
                 self.assertTrue((extracted / "usr/share/icons/hicolor/scalable/apps/pointlabstudio.svg").is_file())
                 self.assertFalse((extracted / "DEBIAN/postrm").exists())
                 self.assertFalse((extracted / "home").exists())

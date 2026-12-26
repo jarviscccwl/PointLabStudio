@@ -22,9 +22,9 @@ from core.calibration import (
 from core.calibration_display import projection_colors
 from core.calibration_files import read_calibration_bundle, CALIBRATION_FILE_FILTER
 from core.color.colormaps import compute_colors, list_colormaps
-from core.fusion import project_box_segments, sample_image_colors
+from core.fusion import ImageRectifier, project_box_segments, sample_image_colors
 from core.io.recording_types import FrameData, FrameRef, RecordingSource, StreamInfo
-from core.model.entities import COLOR_MODES, ScalarField
+from core.model.entities import COLOR_MODES, DEFAULT_POINT_SIZE, ScalarField
 from core.object_tracking import Box3D
 from core.recording_sync import TimestampMatcher
 from ui.recording_tasks import RecordingTask
@@ -53,6 +53,15 @@ class BrowserStream:
 
     def __post_init__(self):
         self.cache_identity = self.source.cache_token()
+
+    def frame_position(self, index):
+        """Position in the imported range, which can omit frames without timestamps."""
+        if index is None or not self.frames:
+            return None
+        offset = index - self.frames[0].index
+        if 0 <= offset < len(self.frames) and self.frames[offset].index == index:
+            return offset
+        return next((i for i, ref in enumerate(self.frames) if ref.index == index), None)
 
     @property
     def key(self):
@@ -111,6 +120,7 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
         super().__init__(parent)
         self._init_prepared_frames()
         self.entries = []
+        self._entries_by_key = {}
         self._worker = None
         self._pending = None
         self._reload_topics = set()
@@ -119,6 +129,7 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
         self._read_started_at = None
         self._cache = OrderedDict()
         self._cache_bytes = 0
+        self._rectifier = ImageRectifier()
         self._matcher_cache = {}
         self._page_offsets = {}
         self._page_positions = {}
@@ -130,7 +141,7 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
         self.colormap = "default"
         self.color_field = ""
         self.color_range = None
-        self.point_size = 2.0
+        self.point_size = DEFAULT_POINT_SIZE
         self._source_frames = []
         self._image_colors = None
         self._display_calibration = None
@@ -294,7 +305,7 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
         self._reload_topics.clear()
 
     def entry(self, key):
-        return next((entry for entry in self.entries if entry.key == key), None)
+        return self._entries_by_key.get(tuple(key) if isinstance(key, list) else key)
 
     def set_entries(self, entries, *, state=None):
         self._clear_prepared()
@@ -304,6 +315,7 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
             self.camera.currentData(),
         )
         self.entries = list(entries)
+        self._entries_by_key = {entry.key: entry for entry in self.entries}
         self.tracking.set_entries(self.entries)
         self._matcher_cache.clear()
         self._timeline_cache.clear()
@@ -398,6 +410,7 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
         self.reload_action.setEnabled(bool(self.entries))
         self.reload_topic_action.setEnabled(self.entry(self.primary.currentData()) is not None)
         self.reload_comparison_action.setEnabled(comparing and self.entry(self.secondary.currentData()) is not None)
+        self.sync_diagnostics.setEnabled(self.reload_comparison_action.isEnabled())
         for combo in (self.primary, self.secondary):
             index = combo.currentIndex()
             combo.setToolTip(combo.itemData(index, Qt.ToolTipRole) or "选择数据流")
@@ -438,6 +451,7 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
         self.jump_button.setVisible(multiple)
         self.range_button.setVisible(multiple)
         self._update_range_row()
+        self.time_label.setToolTip("")
         if bounds is not None and entry and entry.frames:
             ref = entry.frames[min(self.position.value() - 1, count - 1)]
             stamp = ref.record_time_ns if self.basis.currentData() == "record" else ref.timestamp_ns
@@ -471,7 +485,7 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
         match = self._matcher(entry, self.basis.currentData()).closest(target, None)
         if match is None:
             return False
-        position = next(i for i, ref in enumerate(entry.frames) if ref.index == match[0])
+        position = entry.frame_position(match[0])
         self.play.setChecked(False)
         self.position.setValue(position + 1)
         return True
@@ -491,7 +505,7 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
         if secondary is None:
             return
         index = self._displayed_indices[1]
-        position = next((i + 1 for i, ref in enumerate(secondary.frames) if ref.index == index), 1)
+        position = (secondary.frame_position(index) or 0) + 1
         state = self.state()
         state.update(primary=state["secondary"], secondary=state["primary"], position=position,
                      offset_ms=-state["offset_ms"])
@@ -529,8 +543,19 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
                 _find_key(self.camera, cameras[0].key) if len(cameras) == 1 else 0
             )
             self.camera.blockSignals(False)
+            self._apply_device_profile()
         self._update_context_controls()
         self._request_frame()
+
+    def _apply_device_profile(self):
+        pair = [self.entry(key) for key in self._pair]
+        image = next((item for item in pair if item and item.stream.kind == "image"), None)
+        if image and "calibration" in image.stream.metadata:
+            data = image.stream.metadata["calibration"]
+            if not any(item and item.source is image.source and item.stream.id == "cloud" for item in pair):
+                data = dict(data, T_camera_lidar=None)
+            self.calibration = calibration_from_dict(data)
+            self._calibration_origin = "奥比 SDK · 包内参数"
 
     def _camera_changed(self, *_args):
         if self._building:
@@ -699,7 +724,25 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
         )
 
     def _change_point_size(self, delta):
-        self.set_point_size(max(1, min(20, self.point_size + delta)))
+        self.set_point_size(self.point_size + delta)
+
+    def diagnose_timing(self):
+        from ui.widgets.sync_dialog import SyncDialog
+
+        self.play.setChecked(False)
+        try:
+            dialog = SyncDialog(self)
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            self.status.show()
+            return
+        dialog._start()
+        if dialog.exec() == QDialog.Accepted:
+            if dialog.jump_index is not None:
+                self.position.setValue(dialog.jump_index+1)
+            elif dialog.solution and dialog.solution[1]:
+                self.offset.setValue(dialog.solution[1].offset_ns/1e6)
+        dialog.deleteLater()
 
     def _matcher(self, entry, basis):
         # Offset is cheap to apply to the query; retain one matcher per stream
@@ -779,9 +822,7 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
                 image_time = timestamp
                 if (entry.stream.kind != "image" and secondary
                         and secondary.stream.kind == "image" and match):
-                    secondary_ref = next(
-                        frame for frame in secondary.frames if frame.index == match[0]
-                    )
+                    secondary_ref = secondary.frames[secondary.frame_position(match[0])]
                     image_time = (
                         secondary_ref.record_time_ns
                         if basis == "record"
@@ -859,22 +900,7 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
                     image = image_frame.value
                     projection_calibration = current_calibration
                     if undistort:
-                        import cv2
-
-                        width, height = image.shape[1], image.shape[0]
-                        matrix = current_calibration.K.copy()
-                        matrix[0] *= width / current_calibration.width
-                        matrix[1] *= height / current_calibration.height
-                        if current_calibration.distortion_model == "equidistant":
-                            image = cv2.fisheye.undistortImage(
-                                image,
-                                matrix,
-                                current_calibration.D,
-                                Knew=matrix,
-                                new_size=(width, height),
-                            )
-                        else:
-                            image = cv2.undistort(image, matrix, current_calibration.D)
+                        image = self._rectifier.apply(image, current_calibration)
                         frames[image_index] = replace(image_frame, value=image)
                         projection_calibration = replace(
                             current_calibration,
@@ -1262,6 +1288,8 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
             view.image.set_projected_boxes(projected)
 
     def set_point_size(self, size):
+        control = self.cloud_display.size
+        size = max(control.minimum(), min(control.maximum(), size))
         self.point_size = size
         for view in (self.left, self.right):
             if view.cloud is not None:
@@ -1270,7 +1298,7 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
         self._sync_cloud_display()
         self.display_changed.emit()
 
-    def _add_cloud(self):
+    def scene_cloud(self):
         side = next(
             (
                 side
@@ -1285,6 +1313,11 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
             cloud = deepcopy(self.current_frames[side].value)
             cloud.path = None
             cloud.name = f"{cloud.name} · 帧 {self._displayed_indices[side] + 1}"
+            return cloud
+
+    def _add_cloud(self):
+        cloud = self.scene_cloud()
+        if cloud is not None:
             self.cloud_to_scene.emit(cloud)
 
     def export_current(self, side=0):
@@ -1447,6 +1480,8 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
             else None
         )
         self._calibration_origin = str(state.get("calibration_origin", "")) if self.calibration else ""
+        if "calibration_origin" not in state and not self.calibration:
+            self._apply_device_profile()
         self._calibration_key = None
         self.overlay.setChecked(bool(state.get("overlay")))
         self.undistort.setChecked(bool(state.get("undistort")))
@@ -1456,7 +1491,7 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
         self.set_color_range(state.get("color_range"))
         self.calibration_panel.colorize.setChecked(bool(state.get("image_colorize")))
         self.calibration_panel.box_overlay.setChecked(bool(state.get("box_overlay", True)))
-        self.set_point_size(state.get("point_size", 2.0))
+        self.set_point_size(state.get("point_size", DEFAULT_POINT_SIZE))
         self.calibration_panel.set_display_options(state.get("projection_style", {}))
         self._building = False
         self._update_context_controls()
@@ -1491,6 +1526,7 @@ class RecordingBrowser(PreparedFramesMixin, RecordingChromeMixin, QWidget):
         self.tracking.clear()
         self._cache.clear()
         self._cache_bytes = 0
+        self._rectifier = ImageRectifier()
         self._page_offsets.clear()
         self._page_positions.clear()
         self.calibration = None

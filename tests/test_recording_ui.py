@@ -166,6 +166,16 @@ class RecordingBrowserTests(unittest.TestCase):
             lambda: self.browser._worker is None and self.browser._pending is None,
         )
 
+    def test_display_size_uses_saved_value_or_subpixel_default(self):
+        control = self.browser.cloud_display.size
+        self.assertEqual((control.minimum(), control.value()), (.5, .5))
+        self.browser.restore_state({"point_size": 4.5})
+        self.assertEqual(self.browser.point_size, 4.5)
+        self.assertEqual(control.value(), 4.5)
+        self.browser.restore_state({})
+        self.assertEqual(self.browser.state()["point_size"], .5)
+        self.assertEqual(control.value(), .5)
+
     def test_rapid_navigation_publishes_latest_frame_only(self):
         source = MemorySource(
             {"a": [FrameData("text", str(i), i, i) for i in range(12)]}

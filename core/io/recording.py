@@ -36,10 +36,14 @@ from core.io.recording_messages import (
 from core.io.scanner import SUPPORTED_EXTS, natural_key
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".gif"}
-SOURCE_EXTENSIONS = IMAGE_EXTENSIONS | {
-    ".mcap",
-    ".bag",
-    ".db3",
+CAPTURE_EXTENSIONS = (".pcap", ".pcapng", ".mcap", ".bag", ".db3", ".uyvy.zst")
+
+
+def is_capture(path):
+    return str(path).lower().endswith(CAPTURE_EXTENSIONS)
+
+
+SOURCE_EXTENSIONS = IMAGE_EXTENSIONS | set(CAPTURE_EXTENSIONS) | {
     ".txt",
     ".csv",
     ".log",
@@ -47,8 +51,6 @@ SOURCE_EXTENSIONS = IMAGE_EXTENSIONS | {
     ".yaml",
     ".yml",
     ".tsv",
-    ".pcap",
-    ".pcapng",
 }
 _PARSER_VERSION = 3
 _PREVIEW_BYTES = 262144
@@ -93,7 +95,7 @@ def is_data_source(path: str, cancel=None) -> bool:
                 if Path(entry.name).suffix.lower() in IMAGE_EXTENSIONS and entry.is_file():
                     return True
         return False
-    return path.is_file() and path.suffix.lower() in SOURCE_EXTENSIONS
+    return path.is_file() and (path.suffix.lower() in SOURCE_EXTENSIONS or is_capture(path))
 
 
 def _image_files(path, cancel=None):
@@ -176,7 +178,9 @@ def discover_source_inventory(paths: list[str], cancel=None, progress=None) -> S
             clouds[identity] = str(path)
         if in_bag:
             return
-        if suffix in IMAGE_EXTENSIONS and grouped:
+        if path.name.lower().endswith(".uyvy.zst"):
+            found[identity] = str(path)
+        elif suffix in IMAGE_EXTENSIONS and grouped:
             image_folders.add(key(path.parent))
             found[key(path.parent)] = str(path.parent)
         elif suffix in SOURCE_EXTENSIONS and not (
@@ -244,6 +248,14 @@ def discover_source_inventory(paths: list[str], cancel=None, progress=None) -> S
         check_cancel(cancel)
         add_file(path, in_bag=any(key(parent) in bags for parent in path.parents))
         report(path)
+
+    # Sidecars belong to the indexed video. Explicitly opened tables still work.
+    for file in list(found.values()):
+        if file.lower().endswith(".uyvy.zst"):
+            for name in ("metadata.json", "timestamps.csv", "sof.csv"):
+                sidecar = key(Path(file).with_name(name))
+                if sidecar not in explicit:
+                    found.pop(sidecar, None)
 
     def order(path):
         check_cancel(cancel)
@@ -374,12 +386,9 @@ class _CachedSource(RecordingSource):
     def build_index(self, stream_ids=None, cancel=None, progress=None):
         signature = self._refresh_source(cancel)
         info = self.info or self.inspect(cancel)
-        selected = (
-            {str(sid) for sid in stream_ids}
-            if stream_ids is not None
-            else {s.id for s in info.streams}
-        )
-        unknown = selected - {s.id for s in info.streams}
+        streams = {s.id: s for s in info.streams}
+        selected = {str(sid) for sid in stream_ids} if stream_ids is not None else set(streams)
+        unknown = selected - streams.keys()
         if unknown:
             raise KeyError(f"Unknown recording streams: {sorted(unknown)}")
         if progress:
@@ -388,19 +397,17 @@ class _CachedSource(RecordingSource):
         self._verify_unchanged(signature, cancel)
         candidate_index = dict(self.index)
         for sid, refs in cached.items():
-            if sid not in candidate_index and sid in {
-                stream.id for stream in info.streams
-            }:
+            if sid not in candidate_index and sid in streams:
                 candidate_index[sid] = refs
         missing = selected - candidate_index.keys()
         if missing:
             pending = {sid: [] for sid in missing}
             ordinals = defaultdict(int)
-            total = sum(s.count or 0 for s in info.streams if s.id in missing)
+            total = sum(streams[sid].count or 0 for sid in missing)
             seen = 0
             for sid, timestamp, raw, encoding, locator in self._messages(missing):
                 check_cancel(cancel)
-                stream = next(s for s in info.streams if s.id == sid)
+                stream = streams[sid]
                 header_time, _ = serialized_header(
                     raw,
                     stream.message_type,
@@ -1133,6 +1140,15 @@ def open_source(path: str, cancel=None) -> RecordingSource:
         return PcapSource(path)
     if Path(path).is_dir():
         return RosbagSource(path) if _bag_metadata(path) else ImageSequenceSource(path)
+    if path.lower().endswith(".uyvy.zst"):
+        from core.io.camera_sources import SensingSource
+
+        return SensingSource(path)
+    if suffix == ".bag":
+        from core.io.camera_sources import OrbbecSource, is_orbbec_bag
+
+        if is_orbbec_bag(Path(path)):
+            return OrbbecSource(path)
     if suffix in (".bag", ".db3"):
         return RosbagSource(path)
     if suffix == ".mcap":

@@ -430,7 +430,8 @@ class RecordingSessionMixin:
                             )
                         )
                         entries.append(BrowserStream(source, stream, frames))
-                self.settings.add_recent(source.path)
+                if not restore and not refresh_state:
+                    self.settings.add_recent(source.path)
             self.recording_browser._cache.clear()
             self.recording_browser._cache_bytes = 0
             browser_state = None
@@ -471,6 +472,7 @@ class RecordingSessionMixin:
                                          compare=True, position=pair.position,
                                          calibration=None, overlay=False, undistort=False,
                                          camera=cameras[0].key if len(cameras) == 1 else None)
+                    browser_state.pop("calibration_origin", None)
             self.recording_browser.set_entries(entries, state=browser_state)
             self._refresh_recording_scene()
             self._rebuild_recent_menu()
@@ -679,7 +681,7 @@ class RecordingSessionMixin:
 
     def _recording_fps(self, fps):
         if self.content_stack.currentWidget() is self.recording_browser:
-            self.status_fps.setText(f"{fps:.0f} FPS")
+            self._display_fps(fps)
 
     def _add_recording_cloud(self, cloud):
         if self._closing:

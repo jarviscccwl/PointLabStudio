@@ -5,7 +5,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout
                                QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget)
 
 from core.color.colormaps import COLOR_MODE_LABELS, list_colormaps
-from core.model.entities import COLOR_MODES
+from core.model.entities import COLOR_MODES, DEFAULT_POINT_SIZE
 
 
 class CloudDisplayPanel(QWidget):
@@ -29,7 +29,8 @@ class CloudDisplayPanel(QWidget):
         self.field = QComboBox()
         self.field_label = QLabel("标量字段")
         self.size = QDoubleSpinBox()
-        self.size.setRange(1, 20)
+        self.size.setRange(.5, 20)
+        self.size.setDecimals(1)
         self.size.setSingleStep(.5)
         self.size.setSuffix(" px")
         self.size.setKeyboardTracking(False)
@@ -67,7 +68,7 @@ class CloudDisplayPanel(QWidget):
         self.size.valueChanged.connect(self.size_changed)
         self.custom_range.toggled.connect(self._toggle_range)
         self.apply_range.clicked.connect(self._apply_range)
-        self.sync(None, "height", "default", "", None, 2)
+        self.sync(None, "height", "default", "", None, DEFAULT_POINT_SIZE)
 
     def _toggle_range(self, checked):
         self.range_row.setVisible(checked)

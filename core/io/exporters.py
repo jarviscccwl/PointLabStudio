@@ -6,40 +6,50 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import os
 
 import numpy as np
 
 from core.io import native_io
+from core.io.output import atomic_output
+from core.cancellation import CancelCb
+from core.progress import ProgressCb
 
 
-def export_entity(entity, path: str, *, include_fields: bool = True) -> None:
-    """把点云写成 .ply / .pcd / .xyz / .txt（按扩展名）。
+def export_entity(entity, path: str, *, include_fields: bool = True,
+                  progress: ProgressCb = None, cancel: CancelCb = None) -> None:
+    """按扩展名写入点云，取消或写入失败时保留已有文件。
 
     include_fields=True 时写出全部标量场与真实颜色；不会把当前显示伪彩色
     烘焙成 RGB（那是显示状态，不是数据）。
     """
     ext = os.path.splitext(path)[1].lower()
     if not include_fields:
-        ext = ".xyz"
+        entity = replace(entity, fields={})
 
     if ext == ".las":
         from core.io.las_io import write_las
-        write_las(entity, path)
+        write = write_las
     elif ext == ".laz":
         raise ValueError("暂不支持导出 .laz，请改用 .las/.ply")
     elif ext == ".e57":
         raise ValueError("暂不支持导出 .e57，请改用 .las/.ply")
     elif ext == ".ply":
-        native_io.write_ply(entity, path)
+        write = native_io.write_ply
     elif ext == ".pcd":
-        native_io.write_pcd(entity, path)
+        write = native_io.write_pcd
     elif ext == ".pts":
-        native_io.write_pts(entity, path)
+        write = native_io.write_pts
     elif ext in (".xyz", ".txt", ".csv"):
-        native_io.write_text(entity, path)
+        write = native_io.write_text
     else:
-        _write_open3d(entity, path, include_fields)
+        write = None
+    with atomic_output(path, cancel=cancel) as temporary:
+        if write is None:
+            _write_open3d(entity, temporary, include_fields)
+        else:
+            write(entity, temporary, progress=progress, cancel=cancel)
 
 
 def _write_open3d(entity, path: str, include_fields: bool) -> None:

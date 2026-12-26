@@ -65,7 +65,9 @@ class Settings:
         if not isinstance(data, dict):
             return cls()
         theme = data.get("theme") if data.get("theme") in ("dark", "light") else "dark"
-        recent = [str(p) for p in data.get("recent_files") or [] if isinstance(p, str)]
+        entries = data.get("recent_files")
+        recent = ([p for p in entries if isinstance(p, str) and p and "\x00" not in p]
+                  if isinstance(entries, list) else [])
         return cls(
             theme=theme,
             recent_files=recent[:10],

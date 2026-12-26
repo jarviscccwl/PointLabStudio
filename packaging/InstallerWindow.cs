@@ -16,12 +16,17 @@ internal sealed class InstallerWindow : System.Windows.Window
 {
     public Func<string, bool, IProgress<int>, string> Run { get; set; }
     public Func<string, bool, IProgress<int>, string> RemoveExisting { get; set; }
+    public Func<string, bool, IProgress<int>, string> ExtractOnly { get; set; }
 
     private const string Product = "PointLab Studio";
     private bool uninstall;
     private readonly TextBlock heading = new TextBlock { FontSize = 17, FontWeight = FontWeights.SemiBold };
     private readonly TextBox path = new TextBox();
     private readonly CheckBox desktop = new CheckBox { Content = "创建桌面快捷方式" };
+    private readonly CheckBox extract = new CheckBox {
+        Content = "仅解压到此目录，不创建快捷方式或登记卸载项",
+        VerticalContentAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 14, 0, 0)
+    };
     private readonly CheckBox launch = new CheckBox {
         Content = "完成后启动 " + Product, Visibility = Visibility.Collapsed,
         VerticalContentAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 8, 0, 0)
@@ -36,7 +41,7 @@ internal sealed class InstallerWindow : System.Windows.Window
     private bool busy;
     private bool complete;
 
-    public InstallerWindow(string folder, bool uninstall, string version)
+    public InstallerWindow(string folder, bool uninstall, string version, bool portable, bool portableOnly)
     {
         this.uninstall = uninstall;
         Title = Product + (uninstall ? " 卸载" : " 安装");
@@ -112,7 +117,12 @@ internal sealed class InstallerWindow : System.Windows.Window
             browse.Click += Browse;
             DockPanel.SetDock(browse, Dock.Right);
             row.Children.Add(browse);
-            desktop.Margin = new Thickness(0, 15, 0, 0);
+            extract.IsChecked = portable;
+            extract.IsEnabled = !portableOnly;
+            if (portableOnly)
+                extract.Content = "仅解压 · 当前无登记权限，解压后可直接运行";
+            options.Children.Add(extract);
+            desktop.Margin = new Thickness(0, 10, 0, 0);
             desktop.VerticalContentAlignment = VerticalAlignment.Center;
             var choice = new Grid();
             choice.Children.Add(desktop);
@@ -125,7 +135,7 @@ internal sealed class InstallerWindow : System.Windows.Window
                 Title = Product + " 卸载";
                 heading.Text = "确认卸载 " + Product + "？";
                 path.IsReadOnly = true;
-                browse.Visibility = choice.Visibility = Visibility.Collapsed;
+                browse.Visibility = choice.Visibility = extract.Visibility = Visibility.Collapsed;
                 primary.Content = "确认卸载";
                 primary.IsEnabled = true;
                 primary.IsDefault = false;
@@ -133,12 +143,17 @@ internal sealed class InstallerWindow : System.Windows.Window
                 secondary.Focus();
             };
             Action refresh = delegate {
-                bool existing = WindowsSetup.IsInstalled(path.Text.Trim());
+                bool unpack = extract.IsChecked == true;
+                bool existing = !unpack && WindowsSetup.IsInstalled(path.Text.Trim());
                 remove.Visibility = existing ? Visibility.Visible : Visibility.Collapsed;
-                desktop.Visibility = existing ? Visibility.Collapsed : Visibility.Visible;
+                desktop.Visibility = existing || unpack ? Visibility.Collapsed : Visibility.Visible;
+                heading.Text = unpack ? "解压位置" : "安装位置";
+                primary.Content = unpack ? "解压" : "安装";
                 primary.IsEnabled = !existing;
             };
             path.TextChanged += delegate { refresh(); };
+            extract.Checked += delegate { refresh(); };
+            extract.Unchecked += delegate { refresh(); };
             refresh();
             choice.Children.Add(remove);
             options.Children.Add(choice);
@@ -174,13 +189,15 @@ internal sealed class InstallerWindow : System.Windows.Window
             path.Focus();
             return;
         }
-        bool shortcut = desktop.IsChecked == true;
+        bool unpack = !uninstall && extract.IsChecked == true;
+        var operation = unpack ? ExtractOnly : Run;
+        bool shortcut = !unpack && desktop.IsChecked == true;
         busy = true;
         primary.IsEnabled = secondary.IsEnabled = false;
         options.Visibility = Visibility.Hidden;
         progress.Visibility = Visibility.Visible;
         message.Visibility = Visibility.Collapsed;
-        heading.Text = uninstall ? "正在卸载" : "正在安装";
+        heading.Text = uninstall ? "正在卸载" : unpack ? "正在解压" : "正在安装";
         bar.Value = 0;
         percent.Text = "0%";
         var reporter = new Progress<int>(value => {
@@ -190,11 +207,11 @@ internal sealed class InstallerWindow : System.Windows.Window
         string result;
         try
         {
-            result = await Task.Run(() => Run(target, shortcut, reporter));
+            result = await Task.Run(() => operation(target, shortcut, reporter));
         }
         catch (Exception error)
         {
-            heading.Text = uninstall ? "卸载失败" : "安装失败";
+            heading.Text = uninstall ? "卸载失败" : unpack ? "解压失败" : "安装失败";
             progress.Visibility = Visibility.Hidden;
             options.Visibility = Visibility.Visible;
             primary.Content = "重试";
@@ -207,7 +224,7 @@ internal sealed class InstallerWindow : System.Windows.Window
             primary.IsEnabled = secondary.IsEnabled = true;
         }
         complete = true;
-        heading.Text = uninstall ? "卸载完成" : "安装完成";
+        heading.Text = uninstall ? "卸载完成" : unpack ? "解压完成" : "安装完成";
         bar.Value = 100;
         percent.Text = "100%";
         if (!string.IsNullOrWhiteSpace(result))

@@ -374,6 +374,43 @@ def calibration_to_dict(calibration: CameraCalibration) -> dict:
     }
 
 
+@dataclass
+class StereoRig:
+    """Horizontal pinhole pair. T_right_left maps left optical coordinates to right."""
+
+    left: CameraCalibration
+    right: CameraCalibration
+    T_right_left: np.ndarray
+
+    def __post_init__(self):
+        if (self.left.width, self.left.height) != (self.right.width, self.right.height):
+            raise ValueError("双目相机需要相同分辨率。")
+        for camera in (self.left, self.right):
+            if camera.distortion_model == "equidistant" or camera.K[0, 1] != 0:
+                raise ValueError("双目校正仅支持无倾斜量的针孔相机。")
+        self.T_right_left = _transform(self.T_right_left, "T_right_left")
+        center = -self.T_right_left[:3, :3].T @ self.T_right_left[:3, 3]
+        if center[0] <= max(abs(center[1]), abs(center[2]), 1e-6):
+            raise ValueError("需要横向安装的相机，右相机应在左相机的右侧。请核对左右顺序与基线。")
+
+    @property
+    def baseline(self):
+        return float(np.linalg.norm(self.T_right_left[:3, 3]))
+
+    def to_dict(self):
+        return {"left": calibration_to_dict(self.left), "right": calibration_to_dict(self.right),
+                "T_right_left": self.T_right_left.tolist(), "translation_units": "m"}
+
+    @classmethod
+    def from_dict(cls, data):
+        if not isinstance(data, dict) or not {"left", "right", "T_right_left"} <= data.keys():
+            raise ValueError("请选择包含 left、right 和 T_right_left 的双目标定 JSON。")
+        if data.get("translation_units") != "m":
+            raise ValueError("双目标定 JSON 需以米为单位，translation_units 应为 m。")
+        return cls(calibration_from_dict(data["left"]), calibration_from_dict(data["right"]),
+                   data["T_right_left"])
+
+
 def project_points(xyz: np.ndarray, calibration: CameraCalibration,
                    image_size: tuple[int, int] | None = None, *,
                    clip_to_image: bool = True) -> tuple[np.ndarray, np.ndarray]:
@@ -386,6 +423,12 @@ def project_points(xyz: np.ndarray, calibration: CameraCalibration,
     ``clip_to_image=False`` retains finite offscreen pixels for clipping lines;
     nonfinite and nonpositive-depth points are still excluded.
     """
+    pixels, indices, _ = project_with_depth(xyz, calibration, image_size, clip_to_image=clip_to_image)
+    return pixels, indices
+
+
+def project_with_depth(xyz, calibration, image_size=None, *, clip_to_image=True):
+    """Return camera-space Z with each visible pixel for occlusion testing."""
     if calibration.T_camera_lidar is None:
         raise ValueError(
             "Projection requires explicit T_camera_lidar extrinsics. "
@@ -402,12 +445,22 @@ def project_points(xyz: np.ndarray, calibration: CameraCalibration,
         width = _dimension(image_size[0], "image width")
         height = _dimension(image_size[1], "image height")
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        camera = points @ transform[:3, :3].T + transform[:3, 3]
-        indices = np.flatnonzero(np.isfinite(camera).all(axis=1) & (camera[:, 2] > 0))
-        normalized = camera[indices, :2] / camera[indices, 2, None]
-        x, y = normalized.T
-        radius_squared = x * x + y * y
+        if np.array_equal(transform, np.eye(4)):
+            camera = points
+        else:
+            camera = points @ transform[:3, :3].T
+            camera += transform[:3, 3]
+        z = camera[:, 2]
+        front = (z > 0) & np.isfinite(z)
+        if front.all():
+            indices = np.arange(len(points), dtype=np.intp)
+        else:
+            indices = np.flatnonzero(front)
+            camera = camera[indices]
+            z = camera[:, 2]
+        x, y = camera[:, 0] / z, camera[:, 1] / z
         if calibration.distortion_model == "equidistant":
+            radius_squared = x * x + y * y
             radius = np.sqrt(radius_squared)
             theta = np.arctan(radius)
             theta_squared = theta * theta
@@ -418,7 +471,8 @@ def project_points(xyz: np.ndarray, calibration: CameraCalibration,
             theta_distorted = theta * (1 + theta_squared * angular_polynomial)
             scale = np.divide(theta_distorted, radius, out=np.ones_like(radius), where=radius != 0)
             distorted_x, distorted_y = x * scale, y * scale
-        else:
+        elif calibration.D.any():
+            radius_squared = x * x + y * y
             coefficients = np.zeros(8)
             coefficients[:calibration.D.size] = calibration.D
             k1, k2, p1, p2, k3, k4, k5, k6 = coefficients
@@ -426,11 +480,25 @@ def project_points(xyz: np.ndarray, calibration: CameraCalibration,
                       / (1 + radius_squared * (k4 + radius_squared * (k5 + radius_squared * k6))))
             distorted_x = x * radial + 2 * p1 * x * y + p2 * (radius_squared + 2 * x * x)
             distorted_y = y * radial + p1 * (radius_squared + 2 * y * y) + 2 * p2 * x * y
-        pixels = np.column_stack((distorted_x, distorted_y, np.ones_like(x))) @ calibration.K.T
-        pixels = pixels[:, :2]
-        pixels *= [width / calibration.width, height / calibration.height]
-    visible = np.isfinite(pixels).all(axis=1)
+        else:
+            distorted_x, distorted_y = x, y
+        k = calibration.K
+        pixels = np.empty((len(x), 2), dtype=np.float64)
+        pixels[:, 0] = distorted_x * k[0, 0]
+        if k[0, 1]:
+            pixels[:, 0] += distorted_y * k[0, 1]
+        pixels[:, 0] += k[0, 2]
+        pixels[:, 1] = distorted_y * k[1, 1]
+        if k[1, 0]:
+            pixels[:, 1] += distorted_x * k[1, 0]
+        pixels[:, 1] += k[1, 2]
+        if (width, height) != (calibration.width, calibration.height):
+            pixels[:, 0] *= width / calibration.width
+            pixels[:, 1] *= height / calibration.height
+    visible = np.isfinite(pixels[:, 0]) & np.isfinite(pixels[:, 1])
     if clip_to_image:
         visible &= ((pixels[:, 0] >= 0) & (pixels[:, 0] < width)
                     & (pixels[:, 1] >= 0) & (pixels[:, 1] < height))
-    return pixels[visible], indices[visible]
+    if visible.all():
+        return pixels, indices, z
+    return pixels[visible], indices[visible], z[visible]

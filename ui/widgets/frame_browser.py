@@ -105,6 +105,8 @@ class FrameBrowser(QWidget):
             self.secondary.key_next_file.connect(self.next_requested)
             self.secondary.key_prev_file.connect(self.previous_requested)
             self.secondary.key_reset_view.connect(self.secondary.reset_view)
+            self.secondary.key_point_size.connect(self.primary.key_point_size.emit)
+            self.secondary.key_show_help.connect(self.primary.key_show_help.emit)
             self.secondary.set_grid_visible(self.primary._grid_visible)
         if self.secondary is not None:
             self.secondary_pane.setVisible(enabled)

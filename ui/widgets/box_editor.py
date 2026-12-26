@@ -193,9 +193,12 @@ class BoxEditor(QWidget):
         # Pointer gestures retain their initial projection until release. Other
         # edits keep the box reachable immediately and debounce the cloud scan.
         if not any(view._drag for view in self.views.values()):
-            for view in self.views.values():
-                view.reset_projection()
-            self._context_timer.start()
+            if len(self._points) <= self.MAX_DISPLAY_POINTS:
+                self._refresh_context()
+            else:
+                for view in self.views.values():
+                    view.reset_projection()
+                self._context_timer.start()
         self._refresh()
         self.box_edited.emit(box)
 

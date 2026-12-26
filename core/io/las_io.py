@@ -11,6 +11,7 @@ import os
 
 import numpy as np
 
+from core.io.output import output_blocks
 from core.model.entities import CloudEntity, ScalarField
 
 LAS_SIGNATURE = b"LASF"
@@ -113,82 +114,76 @@ def read_las(path: str) -> CloudEntity:
     return entity
 
 
-def write_las(entity, path: str, *, scale: float = 0.001) -> None:
-    """写 LAS 1.2：有点格式 2（RGB）或 0；保留 intensity/classification。"""
-    xyz = np.asarray(entity.xyz, dtype=np.float64)
-    if len(xyz) == 0:
+def write_las(entity, path: str, *, scale: float = 0.001, progress=None, cancel=None) -> None:
+    """分块写 LAS 1.2，使用点格式 2（RGB）或 0。"""
+    xyz = np.asarray(entity.xyz)
+    n = len(xyz)
+    if not n:
         raise ValueError("空点云无法导出 LAS")
-    if not np.isfinite(xyz).all() or not np.isfinite(scale) or scale <= 0:
+    if n > np.iinfo(np.uint32).max:
+        raise ValueError("点数超出 LAS 1.2 上限，请分批导出")
+    mins = np.array([c.min() for c in xyz.T], dtype=np.float64)
+    maxs = np.array([c.max() for c in xyz.T], dtype=np.float64)
+    if not np.isfinite([mins, maxs]).all() or not np.isfinite(scale) or scale <= 0:
         raise ValueError("LAS 导出需要有限坐标和正的坐标精度")
-    has_rgb = "rgb" in entity.fields and np.asarray(entity.fields["rgb"].data).shape == (len(xyz), 3)
-    point_format = 2 if has_rgb else 0
-    record_length = 26 if has_rgb else 20
-
-    origin = np.floor(xyz.min(axis=0)).astype(np.float64)
-    scale_arr = np.array([scale, scale, scale], dtype=np.float64)
-    quantized = np.round((xyz - origin) / scale_arr)
-    if np.any(quantized > np.iinfo(np.int32).max):
+    origin = np.floor(mins)
+    if np.any(np.rint((maxs - origin) / scale) > np.iinfo(np.int32).max):
         raise ValueError("坐标范围超出毫米精度 LAS 的表示范围，请改用 PLY/PCD")
-    ints = quantized.astype(np.int32)
 
-    intensity = entity.fields.get("intensity")
-    if intensity is not None:
-        values = np.asarray(intensity.data, dtype=np.float64).reshape(-1)
-        if values.size and np.nanmax(values) <= 1.0001:
-            values = values * 65535.0
-        intensity_u16 = np.clip(np.round(values), 0, 65535).astype("<u2")
-    else:
-        intensity_u16 = np.zeros(len(xyz), dtype="<u2")
+    rgb = entity.field("rgb")
+    if rgb is not None and rgb.shape != (n, 3):
+        raise ValueError("LAS 颜色字段需要每点 3 个分量")
+    intensity = entity.field("intensity")
+    labels = entity.field("classification")
+    if labels is None:
+        labels = entity.field("labels")
+    if any(a is not None and a.size != n for a in (labels, intensity)):
+        raise ValueError("LAS 强度和分类字段需要每点 1 个值")
+    intensity_scale = (65535. if intensity is not None and intensity.dtype.kind == "f"
+                       and np.nanmax(intensity) <= 1.0001 else 1.)
+    color_scale = 1.
+    if rgb is not None:
+        if rgb.dtype == np.uint8:
+            color_scale = 257.
+        elif rgb.dtype.kind == "f" and np.nanmax(rgb) <= 1.0001:
+            color_scale = 65535.
 
-    labels = entity.fields.get("classification") or entity.fields.get("labels")
-    if labels is not None:
-        values = np.asarray(labels.data, dtype=np.float64)
-        if not np.isfinite(values).all() or np.any((values < 0) | (values > 31)):
-            raise ValueError("LAS 1.2 分类值需在 0–31 范围内；请改用 PLY/PCD 保留当前标签")
-        cls = np.round(values).astype("u1")
-    else:
-        cls = np.zeros(len(xyz), dtype="u1")
-
-    header_size, offset = 227, 227
-    version = (1, 2)
-    header = bytearray(header_size)
-    header[0:4] = LAS_SIGNATURE
-    header[24] = version[0]
-    header[25] = version[1]
-    np.frombuffer(header, dtype="<u2", count=1, offset=94)[:] = header_size
-    np.frombuffer(header, dtype="<u4", count=1, offset=96)[:] = offset
+    point_format = 2 if rgb is not None else 0
+    dtype = np.dtype(_fmt_arrays(point_format))
+    header = bytearray(227)
+    header[:4] = LAS_SIGNATURE
+    header[24:26] = bytes((1, 2))
+    np.frombuffer(header, dtype="<u2", count=1, offset=94)[:] = len(header)
+    np.frombuffer(header, dtype="<u4", count=1, offset=96)[:] = len(header)
     header[104] = point_format
-    np.frombuffer(header, dtype="<u2", count=1, offset=105)[:] = record_length
-    np.frombuffer(header, dtype="<u4", count=1, offset=107)[:] = len(xyz)
-    np.frombuffer(header, dtype="<f8", count=3, offset=131)[:] = scale_arr
+    np.frombuffer(header, dtype="<u2", count=1, offset=105)[:] = dtype.itemsize
+    # 无多回波信息时，每个点按单次回波记录。
+    np.frombuffer(header, dtype="<u4", count=2, offset=107)[:] = n
+    np.frombuffer(header, dtype="<f8", count=3, offset=131)[:] = scale
     np.frombuffer(header, dtype="<f8", count=3, offset=155)[:] = origin
-    # 包围盒（float64 位置 179..227）
-    mins, maxs = xyz.min(axis=0), xyz.max(axis=0)
-    np.frombuffer(header, dtype="<f8", count=6, offset=179)[:] = np.c_[maxs, mins].ravel()
-
-    if has_rgb:
-        rgb = np.asarray(entity.fields["rgb"].data, dtype=np.float64)
-        if rgb.size and np.nanmax(rgb) <= 1.0001:
-            rgb = rgb * 65535.0
-        rgb_u16 = np.clip(np.round(rgb), 0, 65535).astype("<u2")
-        dtype = np.dtype([("X", "<i4"), ("Y", "<i4"), ("Z", "<i4"),
-                          ("intensity", "<u2"), ("flags", "u1"), ("classification", "u1"),
-                          ("scan_angle", "i1"), ("user", "u1"), ("point_source", "<u2"),
-                          ("red", "<u2"), ("green", "<u2"), ("blue", "<u2")])
-        rec = np.zeros(len(xyz), dtype=dtype)
-        rec["red"], rec["green"], rec["blue"] = rgb_u16[:, 0], rgb_u16[:, 1], rgb_u16[:, 2]
-    else:
-        dtype = np.dtype([("X", "<i4"), ("Y", "<i4"), ("Z", "<i4"),
-                          ("intensity", "<u2"), ("flags", "u1"), ("classification", "u1"),
-                          ("scan_angle", "i1"), ("user", "u1"), ("point_source", "<u2")])
-        rec = np.zeros(len(xyz), dtype=dtype)
-    rec["X"], rec["Y"], rec["Z"] = ints[:, 0], ints[:, 1], ints[:, 2]
-    rec["intensity"] = intensity_u16
-    rec["classification"] = cls
+    bounds = np.rint((np.stack((maxs, mins)) - origin) / scale) * scale + origin
+    np.frombuffer(header, dtype="<f8", count=6, offset=179)[:] = bounds.T.ravel()
 
     with open(path, "wb") as f:
-        f.write(bytes(header))
-        f.write(rec.tobytes())
+        f.write(header)
+        for part in output_blocks(n, 131072, progress, cancel):
+            rec = np.zeros(part.stop - part.start, dtype=dtype)
+            rec["flags"] = 9
+            for axis, name in enumerate("XYZ"):
+                rec[name] = np.rint((xyz[part, axis] - origin[axis]) / scale)
+            if intensity is not None:
+                values = intensity.reshape(-1)[part].astype(np.float64) * intensity_scale
+                rec["intensity"] = np.clip(np.rint(values), 0, 65535)
+            if labels is not None:
+                values = labels.reshape(-1)[part]
+                if not np.isfinite(values).all() or np.any((values < 0) | (values > 31)):
+                    raise ValueError("LAS 1.2 分类值需在 0–31 范围内；请改用 PLY/PCD 保留当前标签")
+                rec["classification"] = np.rint(values)
+            if rgb is not None:
+                for axis, name in enumerate(("red", "green", "blue")):
+                    values = rgb[part, axis].astype(np.float64) * color_scale
+                    rec[name] = np.clip(np.rint(values), 0, 65535)
+            f.write(rec.view(np.uint8))
 
 
 # ---------------- 可选依赖格式 ----------------
